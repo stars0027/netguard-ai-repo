@@ -388,7 +388,7 @@
 
   // Map panel with a switch between the real map and the old tactical grid (the radar canvas passed in).
   function geoPanel(radarCanvas) {
-    let map = null, alive = true, view = 'map';
+    let map = null, alive = true, view = 'map', siteCoords = null;
     const status = el('p', { class: 'foot geostat', role: 'status' }, 'Loading map…');
     const wrap = el('div', { class: 'radarbox mapbox' });
     const mapBtn = el('button', { class: 'btn sm', type: 'button', 'aria-pressed': 'true' }, 'Geographic map');
@@ -421,7 +421,17 @@
         if (['critical', 'high'].includes(a.severity)) m.severity = a.severity;
       }
       const items = [...by.values()].slice(0, 25);
-      await Promise.all(items.map(async (m) => { m.geo = await getGeo(m.id, m.demo); m.lat = m.geo && m.geo.lat; m.lon = m.geo && m.geo.lon; }));
+      await Promise.all(items.map(async (m) => {
+        m.geo = await getGeo(m.id, m.demo); m.lat = m.geo && m.geo.lat; m.lon = m.geo && m.geo.lon;
+        // internal LAN attacker: no public location, so place it in a stable spot around "Your network"
+        if (m.geo && m.geo.private && siteCoords && typeof siteCoords.lat === 'number') {
+          let h = 0;
+          for (let i = 0; i < m.id.length; i++) h = (h * 31 + m.id.charCodeAt(i)) >>> 0;
+          const ang = ((h % 360) * Math.PI) / 180, dist = 1.2 + ((h >>> 8) % 10) * 0.18;
+          m.lat = siteCoords.lat + Math.sin(ang) * dist; m.lon = siteCoords.lon + Math.cos(ang) * dist;
+          m.geo = { ...m.geo, country_code: 'LAN', country: 'Internal LAN Network', city: siteCoords.city || 'Local Subnet', region: siteCoords.country || '', lat: m.lat, lon: m.lon, org: 'RFC1918 Private Network' };
+        }
+      }));
       if (!alive) return;
       const placed = items.filter((m) => typeof m.lat === 'number');
       for (const m of placed) m.id = m.key; // keep demo and real sources apart even if the address matched
@@ -432,7 +442,7 @@
       const want = focusIp || (S.mapFocus && ('r:' + S.mapFocus.src_ip)) ;
       if (want) { const t = placed.find((m) => m.key === want || m.key === 'd:' + want.replace(/^r:/, '')); S.mapFocus = null; if (t) map.select(t.key, true); }
     }
-    api('GET', '/api/geo-site').then((s) => { if (alive && map && !s.none) map.setSite(s); }).catch(() => {});
+    api('GET', '/api/geo-site').then((s) => { if (alive && map && !s.none) { siteCoords = s; S.site = s; map.setSite(s); build(); } }).catch(() => {});
     build(S.mapFocus ? 'r:' + S.mapFocus.src_ip : null);
     // a new alert (real or demo) arrives: fly to it
     S.onAlert = async (a) => { if (!alive || !a.src_ip) return; const key = (a.demo ? 'd:' : 'r:') + a.src_ip; await build(); if (map) map.select(key, true); };
@@ -534,7 +544,11 @@
     if (a.src_ip) getGeo(a.src_ip, !!a.demo || !!(S.me && S.me.sandbox)).then((g) => {
       if (!g) return;
       if (g.error) { whereBox.replaceChildren(el('span', { class: 'muted' }, g.error)); return; }
-      if (g.private) { whereBox.replaceChildren(el('span', { class: 'muted' }, g.note)); return; }
+      if (g.private) {
+        whereBox.replaceChildren(el('div', { class: 'frow' }, el('span', { class: 'k' }, 'Location'), el('span', { class: 'v' }, 'Internal Company LAN (RFC 1918 Private Subnet)')),
+          S.site ? el('button', { class: 'btn sm', type: 'button', onclick: () => { S.mapFocus = a; close(); location.hash = '#/dashboard'; if (location.hash === '#/dashboard' && S.onAlert) S.onAlert(a); } }, 'Locate on World Map') : null);
+        return;
+      }
       whereBox.replaceChildren(el('div', { class: 'frow' }, el('span', { class: 'k' }, 'Location'), el('span', { class: 'v' }, [placeText(g), coordText(g) ? `(${coordText(g)})` : ''].filter(Boolean).join(' '), g.demo ? demoTag('Demo') : null)),
         g.lat != null ? el('button', { class: 'btn sm', type: 'button', onclick: () => { S.mapFocus = a; close(); location.hash = '#/dashboard'; if (location.hash === '#/dashboard' && S.onAlert) S.onAlert(a); } }, 'Locate on World Map') : null,
         g.note ? el('p', { class: 'muted' }, g.note) : null);
@@ -945,6 +959,7 @@
       try {
         const e = await api('GET', '/api/ai-engine/status');
         setT('ai-eng-status', e.status === 'CALIBRATED' ? 'CALIBRATED' : 'WARMUP LEARNING');
+        setT('ai-eng-devices', (e.calibrated_devices != null ? e.calibrated_devices : 0) + ' of ' + (e.total_devices != null ? e.total_devices : 0) + ' devices calibrated');
         setT('ai-eng-mean', e.learned_mean_pps + ' pkt/s'); setT('ai-eng-stddev', '±' + e.learned_stddev_pps + ' pkt/s');
         setT('ai-eng-ceiling', e.adaptive_ceiling_pps + ' pkt/s'); setT('ai-eng-samples', e.total_samples + ' samples');
         bar.style.width = Math.min(100, Math.round((e.total_samples / (e.warmup_target || 15)) * 100)) + '%';
@@ -958,7 +973,8 @@
         mv('ai-eng-status', 'Engine State'), mv('ai-eng-mean', 'Learned Normal Traffic'), mv('ai-eng-stddev', 'Activity Variance (EMA)'),
         mv('ai-eng-ceiling', 'Dynamic Trigger Ceiling'), mv('ai-eng-samples', 'Heartbeats Analyzed'),
         el('div', { class: 'stat' }, el('div', { class: 'muted small' }, 'Active Vectors'), el('b', { style: 'display:block' }, 'SYN • Port Scan • Auth • ARP • OT (502/102)'))),
-      el('div', { style: 'height:8px;border-radius:6px;background:rgba(255,255,255,.08);overflow:hidden;margin-bottom:12px' }, bar),
+      el('div', { style: 'height:8px;border-radius:6px;background:rgba(255,255,255,.08);overflow:hidden;margin-bottom:8px' }, bar),
+      el('p', { id: 'ai-eng-devices', class: 'muted small', style: 'margin:0 0 12px' }, ''),
       el('button', { class: 'btn', id: 'btn-recalibrate-ai', type: 'button', onclick: async () => {
         try { const r = await api('POST', '/api/ai-engine/recalibrate', {}); toast(r.message); loadSettings(); } catch (x) { toast(x.message, true); }
       } }, 'Recalibrate Activity Baseline'));

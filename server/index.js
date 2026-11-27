@@ -16,7 +16,8 @@ const PORT = Number(process.env.PORT) || 3000;
 const PUBLIC = path.join(__dirname, '..', 'public');
 const AGENT_DIR = path.join(__dirname, '..', 'agent');
 const SECURE = process.env.COOKIE_SECURE === '1' || process.env.NODE_ENV === 'production';
-const TRUST_PROXY = process.env.TRUST_PROXY === '1';
+// On Render (RENDER=true is set by the platform) the app always sits behind the platform proxy, so trust it automatically.
+const TRUST_PROXY = process.env.TRUST_PROXY === '1' || !!process.env.RENDER;
 const ALLOW_SIGNUP = process.env.ALLOW_SIGNUP !== '0';
 
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.json': 'application/json', '.py': 'text/x-python; charset=utf-8' };
@@ -41,6 +42,8 @@ function clientIp(req) {
   if (TRUST_PROXY) {
     const h = String(process.env.CLIENT_IP_HEADER || '').toLowerCase();
     if (h && req.headers[h]) { const v = cleanIp(String(req.headers[h]).split(',').pop()); if (v) return v; }
+    // Cloudflare sets this itself, but anyone can send it directly, so it is only trusted when you say you are behind Cloudflare (CF_PROXY=1).
+    if (process.env.CF_PROXY === '1' && req.headers['cf-connecting-ip']) { const v = cleanIp(String(req.headers['cf-connecting-ip']).split(',')[0].trim()); if (v) return v; }
     const parts = String(req.headers['x-forwarded-for'] || '').split(',').map((x) => x.trim()).filter(Boolean);
     if (parts.length) return cleanIp(parts[Math.max(0, parts.length - PROXY_HOPS)]) || 'unknown';
   }
@@ -148,14 +151,21 @@ route('POST', '/api/auth/signup', 'public', async (req, res, ctx) => {
   const chk = await emailcheck.check(em);
   if (!chk.ok) throw bad('Please enter a valid, active email address.', 400);
   // Strict gate: a new account is NEVER activated without the e-mail code. (ALLOW_UNVERIFIED_SIGNUP=1 is for local testing only.)
-  const needVerify = process.env.ALLOW_UNVERIFIED_SIGNUP === '1' ? mailer.mailReady() : true;
+  // v25: if no mail service is configured, sign-up still works (account is activated). REQUIRE_EMAIL_VERIFY=1 restores the strict gate.
+  const strict = process.env.REQUIRE_EMAIL_VERIFY === '1';
+  const needVerify = mailer.mailReady() || (strict && process.env.ALLOW_UNVERIFIED_SIGNUP !== '1');
   if (needVerify && !mailer.mailReady()) throw bad('Sign-up is not ready yet: the site owner has not set up the verification e-mail service.', 503);
   const r = db.prepare('INSERT INTO users(email,name,pass_hash,pin_hash,created,email_verified) VALUES(?,?,?,?,?,?)')
     .run(em, String(name || em.split('@')[0]).slice(0, 60), auth.hashPassword(password), pin ? auth.hashPassword(pin) : null, now(), needVerify ? 0 : 1);
   const uid = Number(r.lastInsertRowid);
   if (needVerify) {
     try { return send(res, 201, { verify_email: true, ticket: await sendVerifyCode(uid, em), email: em }); }
-    catch (e) { db.prepare('DELETE FROM users WHERE id=?').run(uid); throw e; }
+    catch (e) {
+      if (strict) { db.prepare('DELETE FROM users WHERE id=?').run(uid); throw e; }
+      // mail provider down or over quota: log it, activate the account and sign the user in instead of failing sign-up
+      console.error('sign-up verification mail failed, account activated without it:', e && e.message);
+      db.prepare('UPDATE users SET email_verified=1 WHERE id=?').run(uid);
+    }
   }
   engine.log(uid, null, 'INFO', 'Welcome to NetGuard AI. Add your first device to start protecting it.');
   const token = auth.createSession(uid);
@@ -490,7 +500,7 @@ route('PUT', '/api/settings', 'user', async (req, res, ctx) => {
   try { send(res, 200, saveSettings(ctx.user.id, ctx.body)); } catch (e) { throw bad(e.message); }
 });
 route('GET', '/api/ai-engine/status', 'user', async (req, res, ctx) => {
-  const st = engine.getAgentActivityEngineStats(ctx.user.id);
+  const st = engine.aiEngineStatus(ctx.user.id);
   if (ctx.user.read_only || st.total_agents === 0 || st.total_samples === 0) {
     // sandbox / no device yet: realistic sample baseline so the card never shows 0 or NaN
     const mean = 142, sd = 38, n = 48;
@@ -620,13 +630,21 @@ route('GET', '/api/geo/:ip', 'user', async (req, res, ctx) => {
 });
 // Where the defended network is: the public address one of your online agents connects from.
 route('GET', '/api/geo-site', 'user', async (req, res, ctx) => {
-  const d = db.prepare("SELECT id FROM devices WHERE user_id=? AND virtual=0 AND status='online' ORDER BY last_seen DESC").all(ctx.user.id);
-  for (const x of d) {
-    const st = engine.states.get(x.id);
-    if (st && st.agentIp) { const g = await geo.lookup(st.agentIp, false); if (g && g.lat != null) return send(res, 200, { lat: g.lat, lon: g.lon, city: g.city, country: g.country, demo: !!g.demo }); }
+  if (ctx.user.read_only) return send(res, 200, { lat: 51.5072, lon: -0.1276, city: 'London', country: 'United Kingdom', demo: true }); // sandbox sample site
+  const devs = db.prepare("SELECT id, agent_ip FROM devices WHERE user_id=? AND virtual=0 ORDER BY (status='online') DESC, last_seen DESC").all(ctx.user.id);
+  const candidates = [];
+  for (const d of devs) {
+    const st = engine.states.get(d.id);
+    if (st && st.agentIp) candidates.push(st.agentIp);
+    if (d.agent_ip) candidates.push(d.agent_ip);
   }
-  const sb = ctx.user.read_only ? { lat: 51.5072, lon: -0.1276, city: 'London', country: 'United Kingdom', demo: true } : null; // sandbox sample site
-  send(res, 200, sb || { none: true });
+  if (ctx.ip && ctx.ip !== 'unknown') candidates.push(ctx.ip); // last resort: the signed-in operator's own public address
+  for (const ip of [...new Set(candidates)]) {
+    if (geo.isPrivate(ip)) continue;
+    const g = await geo.lookup(ip, false);
+    if (g && typeof g.lat === 'number' && typeof g.lon === 'number') return send(res, 200, { lat: g.lat, lon: g.lon, city: g.city, country: g.country, ip, demo: !!g.demo });
+  }
+  send(res, 200, { none: true });
 });
 route('GET', '/api/ip/:ip', 'user', async (req, res, ctx) => send(res, 200, ipReport(ctx.user.id, checkIp(ctx.params.ip))));
 

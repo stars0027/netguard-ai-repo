@@ -131,6 +131,13 @@ if (!db.prepare('SELECT 1 FROM migrations WHERE name=?').get('v23_false_alerts')
 // Per-device protection mode. Devices that already exist keep working exactly as before ('live');
 // devices created from now on start in 'monitor' (dry run) until the owner switches them on.
 addCol("ALTER TABLE devices ADD COLUMN mode TEXT NOT NULL DEFAULT 'live'");
+// v25: learned baseline + agent public IP survive server restarts
+addCol('ALTER TABLE devices ADD COLUMN agent_ip TEXT');
+addCol('ALTER TABLE devices ADD COLUMN base_n INTEGER NOT NULL DEFAULT 0');
+addCol('ALTER TABLE devices ADD COLUMN base_mean REAL NOT NULL DEFAULT 0');
+addCol('ALTER TABLE devices ADD COLUMN base_m2 REAL NOT NULL DEFAULT 0');
+addCol('ALTER TABLE devices ADD COLUMN base_var REAL NOT NULL DEFAULT 0');
+addCol('ALTER TABLE devices ADD COLUMN base_learned INTEGER NOT NULL DEFAULT 0');
 // Simulator rows created by older versions: tag them so they stop mixing with real data.
 try {
   db.exec(`UPDATE alerts SET demo=1 WHERE demo=0 AND device_id IN (SELECT id FROM devices WHERE virtual=1);

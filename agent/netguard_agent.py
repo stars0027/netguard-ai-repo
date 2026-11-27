@@ -444,7 +444,7 @@ def post(server, key, path, payload, timeout=6):
 def service_plan(a, script):
     """What --install-service will write and run. The API key goes into a private file, never onto a command line."""
     args = ["--interval", f"{a.interval:g}"]
-    for flag, on in (("--enforce", a.enforce), ("--sniff", a.sniff), ("--allow-lan-block", a.allow_lan_block)):
+    for flag, on in (("--enforce", a.enforce), ("--sniff", a.sniff), ("--no-lan-block", not a.allow_lan_block)):
         if on:
             args.append(flag)
     if SYSTEM == "Linux":
@@ -458,8 +458,10 @@ def service_plan(a, script):
     if SYSTEM == "Windows":
         folder = os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "NetGuard")
         cmd = os.path.join(folder, "agent.cmd")
-        body = (f"@echo off\r\nset NETGUARD_SERVER={a.server}\r\nset NETGUARD_KEY={a.key}\r\n"
-                f'"{sys.executable}" "{script}" {" ".join(args)}\r\n')
+        # self-healing: if Python ever exits or crashes, restart it after 3 s
+        body = (f"@echo off\r\n:loop\r\nset NETGUARD_SERVER={a.server}\r\nset NETGUARD_KEY={a.key}\r\n"
+                f'"{sys.executable}" "{script}" {" ".join(args)}\r\n'
+                "timeout /t 3 /nobreak >nul\r\ngoto loop\r\n")
         return {"os": "Windows", "files": [(cmd, body, 0o600)],
                 "commands": [["icacls", folder, "/inheritance:r", "/grant:r", "SYSTEM:(OI)(CI)F", "Administrators:(OI)(CI)F"],
                              ["schtasks", "/create", "/tn", "NetGuardAgent", "/sc", "onstart", "/ru", "SYSTEM", "/rl", "HIGHEST", "/f", "/tr", f'"{cmd}"'],
@@ -503,10 +505,11 @@ def main():
     ap.add_argument("--enforce", action="store_true", help="actually block attacker IPs in the OS firewall")
     ap.add_argument("--sniff", action="store_true", help="packet sniffer for per-source stats (Linux, root)")
     ap.add_argument("--include-loopback", action="store_true", help="sniff loopback too (testing only)")
-    ap.add_argument("--scan-ports", type=int, default=15, help="distinct local ports one remote IP must probe within 30 s to be reported as a port scan")
+    ap.add_argument("--scan-ports", type=int, default=4, help="distinct local ports one remote IP must probe within 30 s to be reported as a port scan")
     ap.add_argument("--keep-rules", action="store_true", help="leave firewall rules in place on exit")
     ap.add_argument("--once", action="store_true", help="send one sample, print the reply and exit")
-    ap.add_argument("--allow-lan-block", action="store_true", help="also allow blocking private LAN addresses (10/8, 172.16/12, 192.168/16). Off by default so spoofed packets cannot lock out your router")
+    ap.add_argument("--allow-lan-block", dest="allow_lan_block", action="store_true", default=True, help="allow blocking rogue private LAN addresses (default ON). This host, gateways, DNS servers and the NetGuard server are always protected")
+    ap.add_argument("--no-lan-block", dest="allow_lan_block", action="store_false", help="never block private LAN addresses (10/8, 172.16/12, 192.168/16)")
     ap.add_argument("--install-service", action="store_true", help="install as a startup service (systemd on Linux, Scheduled Task on Windows) and exit")
     ap.add_argument("--dry-run", action="store_true", help="with --install-service: show what would be written and run, change nothing")
     ap.add_argument("--anomaly-floor", type=float, default=300.0, help="packets/s below which a statistical anomaly is never reported (default 300)")
@@ -578,25 +581,33 @@ def main():
         t = time.time()
         dt = max(t - last, 0.001)
         last = t
-        conns, listening, syn_recv = sockets(trusted, scans)
+        try:
+            conns, listening, syn_recv = sockets(trusted, scans)
+        except Exception as e:  # a transient OS socket error must never kill the agent
+            log(f"warning: socket scan failed ({e}); retrying next interval")
+            continue
         pps_now = counters.pps()
-        ot_hits = collections.defaultdict(set)
-        for c in conns:  # outside addresses touching Modbus / S7 / DNP3 / OPC-UA ports
-            if c["lport"] in OT_PORTS and not is_lan(c["ip"]) and not ipaddress.ip_address(c["ip"]).is_private:
-                ot_hits[c["ip"]].add(c["lport"])
-        hits = [(m, d) for m, d in (("pps", det_pps.feed(pps_now)), ("conn", det_conn.feed(float(len(conns))))) if d]
-        anomaly = max(hits, key=lambda h: h[1]["z"]) if hits else None
-        payload = {
-            "pps": pps_now, "hostname": hostname, "os": osname, "agent_version": VERSION,
-            "enforce": fw.enabled, "interval": a.interval, "own_ips": sorted(protected),
-            "connections": conns, "listening": listening, "enforced": sorted(fw.applied),
-            "sources": sniffer.flush(dt) if sniffer else [],
-            "auth_failures": auth_tail.poll() if auth_tail else {},
-            "syn_recv": syn_recv, "scans": scans.report(t, a.scan_ports),
-            "ot_hits": {ip: sorted(ps) for ip, ps in ot_hits.items()},
-        }
-        if anomaly:
-            payload["anomaly"] = {"metric": anomaly[0], **anomaly[1]}
+        try:
+            ot_hits = collections.defaultdict(set)
+            for c in conns:  # outside addresses touching Modbus / S7 / DNP3 / OPC-UA ports
+                if c["lport"] in OT_PORTS and c["ip"] not in trusted:
+                    ot_hits[c["ip"]].add(c["lport"])
+            hits = [(m, d) for m, d in (("pps", det_pps.feed(pps_now)), ("conn", det_conn.feed(float(len(conns))))) if d]
+            anomaly = max(hits, key=lambda h: h[1]["z"]) if hits else None
+            payload = {
+                "pps": pps_now, "hostname": hostname, "os": osname, "agent_version": VERSION,
+                "enforce": fw.enabled, "interval": a.interval, "own_ips": sorted(protected),
+                "connections": conns, "listening": listening, "enforced": sorted(fw.applied),
+                "sources": sniffer.flush(dt) if sniffer else [],
+                "auth_failures": auth_tail.poll() if auth_tail else {},
+                "syn_recv": syn_recv, "scans": scans.report(t, a.scan_ports),
+                "ot_hits": {ip: sorted(ps) for ip, ps in ot_hits.items()},
+            }
+            if anomaly:
+                payload["anomaly"] = {"metric": anomaly[0], **anomaly[1]}
+        except Exception as e:
+            log(f"warning: could not collect telemetry ({e}); retrying next interval")
+            continue
         try:
             reply = post(server, a.key, "/api/agent/telemetry", payload)
             backoff = 0

@@ -31,12 +31,15 @@ const K = { low: 6, medium: 4, high: 3 };
 const MULT = { low: 3, medium: 2.2, high: 1.6 };
 const MIN_DELTA = { low: 150, medium: 80, high: 40 };
 
+const isPrivateIp = (ip) => require('./geo').isPrivate(ip);
 function stateFor(device) {
   let s = states.get(device.id);
   if (!s) {
+    const row = db.prepare('SELECT agent_ip, base_n, base_mean, base_m2, base_var, base_learned FROM devices WHERE id=?').get(device.id) || {};
     s = {
-      userId: device.user_id, n: 0, mean: 0, m2: 0, variance: 0, learned: false, over: 0, low: 0,
-      protect: new Set(), agentIp: null, enforced: [], lastPps: 0,
+      userId: device.user_id, n: Number(row.base_n || 0), mean: Number(row.base_mean || 0), m2: Number(row.base_m2 || 0), variance: Number(row.base_var || 0),
+      learned: !!row.base_learned, over: 0, low: 0,
+      protect: new Set(), agentIp: row.agent_ip || null, enforced: [], lastPps: 0,
       scan: new Map(), brute: new Map(), cooldown: new Map(), warned: new Set(),
       safeUntil: 0, attackUntil: 0, thr: null,
     };
@@ -236,7 +239,12 @@ function ingest(device, raw, remoteAddr) {
   const st = stateFor(device);
   const ts = now();
   st.virtual = !!device.virtual;
-  st.agentIp = device.virtual ? null : cleanIp(remoteAddr || '');
+  if (device.virtual) st.agentIp = null;
+  else {
+    // keep the last good address; a private proxy hop must not replace a known public one
+    const ra = cleanIp(remoteAddr || '');
+    if (ra && (!st.agentIp || !isPrivateIp(ra) || isPrivateIp(st.agentIp))) st.agentIp = ra;
+  }
   st.protect = new Set(t.own_ips);
   st.enforced = t.enforced;
 
@@ -289,6 +297,12 @@ function ingest(device, raw, remoteAddr) {
     // (no 'traffic dropped' alert: an idle laptop is normal, and a quiet link is not an attack)
   }
 
+  // persist the learned baseline so a server restart does not start learning from zero
+  if (!device.virtual) {
+    db.prepare('UPDATE devices SET agent_ip=?, base_n=?, base_mean=?, base_m2=?, base_var=?, base_learned=? WHERE id=?')
+      .run(st.agentIp, st.n, st.mean, st.m2, st.variance, st.learned ? 1 : 0, device.id);
+  }
+
   // ---- 2. per-source detectors ----------------------------------------------------------
   const ignorable = (ip) => isLoopbackOrSpecial(ip) || st.protect.has(ip) || !!db.prepare('SELECT 1 FROM allowlist WHERE user_id=? AND ip=?').get(userId, ip);
 
@@ -329,7 +343,7 @@ function ingest(device, raw, remoteAddr) {
   for (const [ip, m] of st.scan) {
     for (const [p, at] of m) if (ts - at > 30000) m.delete(p);
     if (!m.size) { st.scan.delete(ip); continue; }
-    if (m.size >= AUTO.SCAN_PORTS) {
+    if (m.size >= (/windows/i.test(device.os || '') ? Math.min(AUTO.SCAN_PORTS, 4) : AUTO.SCAN_PORTS)) {
       raise(device, {
         type: 'port_scan', severity: 'high', src_ip: ip, blockable: true,
         title: `Port scan: ${ip} probed ${m.size} different ports in 30 s`, detail: { ports: [...m.keys()].sort((a, b) => a - b).slice(0, 60) },
@@ -349,10 +363,12 @@ function ingest(device, raw, remoteAddr) {
   }
   // Statistical anomaly reported by the agent (EMA + Z-score): rate far outside its own learned normal
   if (t.anomaly && t.anomaly.z > 3.5) {
+    const top = topSource(t, x);
     raise(device, {
-      type: 'anomaly', severity: 'high', blockable: false,
-      title: `Statistical anomaly: ${Math.round(t.anomaly.rate)} ${t.anomaly.metric === 'conn' ? 'connections' : 'pkt/s'} vs normal ${Math.round(t.anomaly.mean)} (z=${t.anomaly.z.toFixed(1)})`,
-      detail: { ...t.anomaly, method: 'EMA + Z-score' }, action: 'Check the source of the traffic.',
+      type: 'anomaly', severity: 'high', src_ip: top ? top.ip : null, blockable: !!top,
+      title: `Statistical anomaly: ${Math.round(t.anomaly.rate)} ${t.anomaly.metric === 'conn' ? 'connections' : 'pkt/s'} vs normal ${Math.round(t.anomaly.mean)} (z=${t.anomaly.z.toFixed(1)})` + (top ? ` from ${top.ip}` : ''),
+      detail: { ...t.anomaly, method: 'Welford + EMA Z-score', top_source: top },
+      action: top ? null : 'Traffic burst across multiple or outbound sockets; no single external attacker IP isolated.',
     });
   }
   for (const [ip, n] of Object.entries(t.auth_failures)) {
@@ -396,13 +412,17 @@ function ingest(device, raw, remoteAddr) {
 function topSource(t, pps) {
   if (t.sources.length) {
     const s = [...t.sources].sort((a, b) => b.pkts - a.pkts)[0];
-    if (s.pkts >= 0.4 * pps) return { ip: s.ip, pkts: Math.round(s.pkts) };
-  } else if (t.connections.length >= 20) {
+    if (s.pkts >= 0.35 * pps) return { ip: s.ip, pkts: Math.round(s.pkts) };
+  }
+  // no packet sniffer (e.g. Windows): the dominant remote address in the socket table
+  if (t.connections.length >= 3) {
     const m = new Map();
     for (const c of t.connections) m.set(c.ip, (m.get(c.ip) || 0) + 1);
     const [ip, n] = [...m].sort((a, b) => b[1] - a[1])[0];
-    if (n >= 0.3 * t.connections.length && n >= 20) return { ip, connections: n };
+    if (n >= 0.3 * t.connections.length && n >= 3) return { ip, connections: n };
   }
+  const scanIps = Object.keys(t.scans || {});
+  if (scanIps.length === 1) return { ip: scanIps[0], ports: t.scans[scanIps[0]] };
   return null;
 }
 
@@ -481,7 +501,7 @@ setInterval(prune, 3600000).unref();
 function getAgentActivityEngineStats(userId) {
   const rows = db.prepare('SELECT id, name, status, last_seen FROM devices WHERE user_id=? AND virtual=0').all(userId);
   const agents = rows.map((d) => {
-    const st = states.get(d.id);
+    const st = states.get(d.id) || (() => { const r = db.prepare('SELECT base_n, base_mean, base_m2, base_var, base_learned FROM devices WHERE id=?').get(d.id) || {}; return { n: r.base_n || 0, mean: r.base_mean || 0, m2: r.base_m2 || 0, variance: r.base_var || 0, learned: !!r.base_learned }; })();
     const n = st ? st.n : 0, mean = st ? st.mean : 0;
     const sd = st ? Math.sqrt(st.learned ? st.variance : st.m2 / Math.max(1, n - 1)) : 0;
     return { id: d.id, name: d.name, status: d.status, last_seen: d.last_seen, samples: n, mean_pps: Math.round(mean), stddev_pps: Math.round(sd), calibrated: n >= AUTO.WARMUP };
@@ -500,13 +520,19 @@ function getAgentActivityEngineStats(userId) {
 }
 // Forget what the engine learned for this user's real devices; it relearns from the next heartbeats.
 function recalibrateUser(userId) {
-  let n = 0;
-  for (const d of db.prepare('SELECT id FROM devices WHERE user_id=? AND virtual=0').all(userId)) { if (states.delete(d.id)) n++; }
-  return n;
+  db.prepare('UPDATE devices SET base_n=0, base_mean=0, base_m2=0, base_var=0, base_learned=0 WHERE user_id=? AND virtual=0').run(userId);
+  for (const d of db.prepare('SELECT id FROM devices WHERE user_id=? AND virtual=0').all(userId)) {
+    const st = states.get(d.id);
+    if (st) { st.n = 0; st.mean = 0; st.m2 = 0; st.variance = 0; st.learned = false; st.thr = null; st.over = 0; }
+  }
+}
+function aiEngineStatus(userId) {
+  const s = getAgentActivityEngineStats(userId);
+  return { ...s, learned_std_pps: s.learned_stddev_pps, adaptive_threshold_pps: s.adaptive_ceiling_pps, calibrated_devices: s.calibrated_agents, total_devices: s.total_agents };
 }
 
 module.exports = {
-  getAgentActivityEngineStats, recalibrateUser, AUTO,
+  getAgentActivityEngineStats, aiEngineStatus, recalibrateUser, AUTO,
   ingest, ingestEvent, addBlock, removeBlock, protectedReason, desiredBlocks, appliedCount, publicAlert, forgetDevice,
   log, stateFor, statusOf, states, deadman,
 };
