@@ -142,7 +142,8 @@ def sockets(trusted, scans=None):
                 if c.status == "SYN_RECV":
                     syn[ip] += 1
                 # probing evidence: inbound peer in a half-open/closing state against one of OUR ports
-                if scans is not None and c.status in PROBE_STATES and (c.status == "SYN_RECV" or c.laddr.port in listen_ports):
+                # ports >= 49152 are Windows/Linux dynamic ports (RPC etc.): touching them is normal traffic, not scanning
+                if scans is not None and c.status in PROBE_STATES and (c.status == "SYN_RECV" or (c.laddr.port in listen_ports and c.laddr.port < 49152)):
                     scans.add(ip, c.laddr.port, now)
                 conns.append({"ip": ip, "lport": c.laddr.port, "state": c.status})
     except (psutil.AccessDenied, PermissionError):

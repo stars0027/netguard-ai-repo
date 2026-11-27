@@ -132,10 +132,17 @@ function raise(device, a) {
   const key = `${a.type}|${a.src_ip || ''}`;
   const last = st.cooldown.get(key);
   if (a.src_ip) st.attackUntil = t + 10000;
-  if (last && t - last.at < 60000) {
-    db.prepare('UPDATE alerts SET count=count+1, updated=? WHERE id=?').run(t, last.id);
-    hub.emit(userId, 'alert_update', { id: last.id, updated: t });
-    return last.id;
+  // Sliding window: while the same thing keeps happening it stays ONE alert with a rising count (10 min for scans, 60 s otherwise).
+  // A resolved alert is never reused, so a new attack after you resolved it is shown again.
+  const quiet = a.type === 'port_scan' ? 600000 : 60000;
+  if (last && t - last.at < quiet) {
+    const cur = db.prepare('SELECT status FROM alerts WHERE id=?').get(last.id);
+    if (cur && cur.status !== 'resolved') {
+      last.at = t;
+      db.prepare('UPDATE alerts SET count=count+1, updated=? WHERE id=?').run(t, last.id);
+      hub.emit(userId, 'alert_update', { id: last.id, updated: t });
+      return last.id;
+    }
   }
   const cfg = getSettings(userId);
   const r = db.prepare('INSERT INTO alerts(user_id,device_id,device_name,type,severity,src_ip,title,detail,status,count,created,updated,demo) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
@@ -346,7 +353,7 @@ function ingest(device, raw, remoteAddr) {
     if (m.size >= (/windows/i.test(device.os || '') ? Math.min(AUTO.SCAN_PORTS, 4) : AUTO.SCAN_PORTS)) {
       raise(device, {
         type: 'port_scan', severity: 'high', src_ip: ip, blockable: true,
-        title: `Port scan: ${ip} probed ${m.size} different ports in 30 s`, detail: { ports: [...m.keys()].sort((a, b) => a - b).slice(0, 60) },
+        title: `Port scan: ${ip} probed ${m.size} different ports (${[...m.keys()].sort((a, b) => a - b).slice(0, 6).join(', ')}${m.size > 6 ? ', …' : ''}) in 30 s`, detail: { ports: [...m.keys()].sort((a, b) => a - b).slice(0, 60) },
       });
     }
   }
