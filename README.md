@@ -150,3 +150,6 @@ Without a key the built-in rule-based assistant is used.
 
 ## v24: autonomous engine
 Detection no longer uses editable thresholds (warm-up 15 samples, 4 sigma above the learned mean, 500 pkt/s floor, instant at 1500, 15-port scan, 6 failed logins). Settings shows live engine stats (`GET /api/ai-engine/status`) and `POST /api/ai-engine/recalibrate` resets the learned baseline.
+
+## v25
+Learned baseline and agent IP are saved in the database. LAN attackers appear near "Your network" on the map. The agent blocks rogue LAN IPs by default (`--no-lan-block` turns it off), restarts itself on Windows, and ignores ports 49152+ as scan evidence. Repeated alerts for the same IP merge into one with a count. Sign-up works without a mail service unless `REQUIRE_EMAIL_VERIFY=1`. Set `CF_PROXY=1` only if the site is behind Cloudflare.
