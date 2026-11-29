@@ -3,7 +3,7 @@ const http = require('node:http');
 const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { db } = require('./db');
+const { db, DATA_DIR } = require('./db');
 const auth = require('./auth');
 const hub = require('./hub');
 const engine = require('./engine');
@@ -184,7 +184,13 @@ const methodsOf = (u) => {
   const strong = [u.totp_on ? 'totp' : null, u.email_otp && (mailer.mailReady() || twofa.smtpReady()) ? 'email' : null].filter(Boolean);
   return strong.length ? strong : (u.pin_hash ? ['pin'] : []);
 };
+// Audit log: who did what, from where. Kept 400 days, exportable as CSV from Settings.
+function audit(uid, ip, action, detail) {
+  try { db.prepare('INSERT INTO audit(user_id,ts,ip,action,detail) VALUES(?,?,?,?,?)').run(uid, now(), ip || null, String(action).slice(0, 60), String(detail || '').slice(0, 300)); } catch { /* never break a request */ }
+}
+setInterval(() => { try { db.prepare('DELETE FROM audit WHERE ts<?').run(now() - 400 * 86400000); } catch { /* ignore */ } }, 86400000).unref();
 const startSession = (res, uid, extra = {}) => {
+  audit(uid, res._ip, 'sign_in', '');
   db.prepare('UPDATE users SET last_login=? WHERE id=?').run(now(), uid);
   send(res, 200, { ok: true, ...extra }, { 'Set-Cookie': auth.cookieHeader(auth.createSession(uid), SECURE) });
 };
@@ -605,7 +611,7 @@ route('GET', '/api/alerts.csv', 'user', async (req, res, ctx) => {
   const rows = db.prepare('SELECT * FROM alerts WHERE user_id=? AND demo=0 ORDER BY created DESC LIMIT 5000').all(ctx.user.id);
   const csv = ['time_utc,severity,type,title,source_ip,device,action,status,count']
     .concat(rows.map((a) => [new Date(a.created).toISOString(), a.severity, a.type, a.title, a.src_ip, a.device_name, a.action, a.status, a.count].map(cell).join(','))).join('\r\n');
-  res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="netguard-alerts.csv"', 'Cache-Control': 'no-store', ...HEADERS });
+  res.writeHead(200, { ...HEADERS, 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="netguard-alerts.csv"', 'Cache-Control': 'no-store', ...HEADERS });
   res.end(csv);
 });
 
@@ -978,6 +984,17 @@ route('POST', '/api/agent/event', 'agent', async (req, res, ctx) => {
   send(res, 200, engine.ingestEvent(ctx.device, ctx.body));
 });
 
+route('GET', '/api/audit', 'user', async (req, res, ctx) => {
+  const n = Math.min(500, Math.max(1, Number(ctx.query.get('limit')) || 100));
+  send(res, 200, db.prepare('SELECT id,ts,ip,action,detail FROM audit WHERE user_id=? ORDER BY id DESC LIMIT ?').all(ctx.user.id, n));
+});
+route('GET', '/api/audit.csv', 'user', async (req, res, ctx) => {
+  const cell = (v) => { let s = String(v == null ? '' : v); if (/^[=+\-@\t\r]/.test(s)) s = "'" + s; return '"' + s.replace(/"/g, '""') + '"'; }; // stops spreadsheet formula injection
+  const rows = db.prepare('SELECT ts,ip,action,detail FROM audit WHERE user_id=? ORDER BY id DESC LIMIT 5000').all(ctx.user.id);
+  const csv = 'time,ip,action,detail\r\n' + rows.map((r) => [new Date(r.ts).toISOString(), r.ip, r.action, r.detail].map(cell).join(',')).join('\r\n') + '\r\n';
+  res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': 'attachment; filename="netguard-audit.csv"', 'Cache-Control': 'no-store' });
+  res.end(csv);
+});
 route('GET', '/healthz', 'public', async (req, res) => send(res, 200, { ok: true, uptime: Math.round(process.uptime()) }));
 
 // ------------------------------------------------------------------ dispatcher
@@ -1030,7 +1047,10 @@ const server = http.createServer(async (req, res) => {
         throw bad('Missing CSRF header', 403);
       }
       if (req.method !== 'GET') ctx.body = await readBody(req);
-      return await r.handler(req, res, ctx);
+      res._ip = ip;
+      const out = await r.handler(req, res, ctx);
+      if (r.mode === 'user' && req.method !== 'GET' && ctx.user && !ctx.user.read_only && res.statusCode < 400 && !/^\/api\/(copilot|auth\/(lock|unlock|logout)|tts)/.test(url.pathname)) audit(ctx.user.id, ip, req.method + ' ' + url.pathname.replace(/\/\d+/g, '/:id'), '');
+      return out;
     }
 
     // canary trap: always answers like an ordinary missing page, so attackers learn nothing
@@ -1048,6 +1068,14 @@ const server = http.createServer(async (req, res) => {
       const origin = process.env.PUBLIC_URL || `${proto}://${host}`;
       if (!/^https?:\/\/[A-Za-z0-9.\-]+(:\d+)?$/.test(origin)) return send(res, 400, { error: 'Bad host' });
       return send(res, 200, installScript(origin.replace(/\/$/, '')), { 'Content-Type': 'text/x-shellscript; charset=utf-8' });
+    }
+    if (url.pathname === '/agent/netguard_agent.py.sha256') {
+      const h = crypto.createHash('sha256').update(fs.readFileSync(path.join(AGENT_DIR, 'netguard_agent.py'))).digest('hex');
+      return send(res, 200, h + '  netguard_agent.py\n', { 'Content-Type': 'text/plain; charset=utf-8' });
+    }
+    if (url.pathname === '/install.ps1') {
+      const origin = (process.env.PUBLIC_URL || (req.headers['x-forwarded-proto'] || (SECURE ? 'https' : 'http')) + '://' + req.headers.host).replace(/\/$/, '');
+      return send(res, 200, installPs1(origin), { 'Content-Type': 'text/plain; charset=utf-8' });
     }
     if (url.pathname === '/agent/netguard_agent.py') return serveFile(res, path.join(AGENT_DIR, 'netguard_agent.py'), { 'Content-Disposition': 'attachment; filename="netguard_agent.py"' });
     let rel = decodeURIComponent(url.pathname);
@@ -1076,6 +1104,9 @@ command -v systemctl >/dev/null || { echo "systemd not found. Run the agent manu
 echo "[1/4] Downloading agent"
 mkdir -p /opt/netguard
 curl -fsSL "$SERVER/agent/netguard_agent.py" -o /opt/netguard/netguard_agent.py
+WANT="$(curl -fsSL "$SERVER/agent/netguard_agent.py.sha256" | cut -d' ' -f1)"
+GOT="$(sha256sum /opt/netguard/netguard_agent.py | cut -d' ' -f1)"
+[ "$WANT" = "$GOT" ] || { rm -f /opt/netguard/netguard_agent.py; echo "Checksum mismatch. Nothing was installed."; exit 1; }
 echo "[2/4] Installing dependency (psutil)"
 python3 -c "import psutil" 2>/dev/null || apt-get install -y python3-psutil 2>/dev/null || dnf install -y python3-psutil 2>/dev/null || pip3 install psutil 2>/dev/null || pip3 install --break-system-packages psutil
 echo "[3/4] Saving configuration"
@@ -1102,10 +1133,51 @@ echo "Check status: systemctl status netguard-agent   |   Uninstall: systemctl d
 `;
 }
 
+// One-command Windows installer (run in an Administrator PowerShell):
+//   $env:NETGUARD_KEY='ng_xxx'; irm https://HOST/install.ps1 | iex
+function installPs1(origin) {
+  return `# NetGuard AI agent installer for Windows. Run in an Administrator PowerShell.
+$ErrorActionPreference = 'Stop'
+$Server = '${origin}'
+$Key = $env:NETGUARD_KEY
+if (-not $Key) { throw "Missing key. Run: \`$env:NETGUARD_KEY='ng_xxx'; irm $Server/install.ps1 | iex" }
+if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Please run PowerShell as Administrator.' }
+$py = (Get-Command python -ErrorAction SilentlyContinue)
+if (-not $py) { throw 'Python 3 is required. Install it from https://www.python.org/downloads/ (tick "Add python.exe to PATH"), then run this again.' }
+$dir = Join-Path $env:ProgramData 'NetGuard'
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+Write-Host '[1/4] Downloading agent'
+$file = Join-Path $dir 'netguard_agent.py'
+Invoke-WebRequest -UseBasicParsing "$Server/agent/netguard_agent.py" -OutFile $file
+Write-Host '[2/4] Checking the download'
+$want = ((Invoke-WebRequest -UseBasicParsing "$Server/agent/netguard_agent.py.sha256").Content -split '\s+')[0].Trim().ToLower()
+$got = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
+if ($want -ne $got) { Remove-Item $file -Force; throw 'The downloaded agent does not match its checksum. Nothing was installed.' }
+Write-Host '[3/4] Installing dependency (psutil)'
+& python -m pip install --quiet psutil
+Write-Host '[4/4] Installing the background service (starts on boot, restarts itself)'
+& python $file --server $Server --enforce --install-service
+Write-Host 'Done. This PC appears as online in your NetGuard dashboard within a few seconds.'
+`;
+}
+
 function lanAddresses() {
   return Object.values(os.networkInterfaces()).flat().filter((i) => i && i.family === 'IPv4' && !i.internal).map((i) => i.address);
 }
 
+
+// ------------------------------------------------------------------ automatic database backups (daily, newest 7 kept, next to the database)
+function backupDb() {
+  try {
+    const dir = path.join(DATA_DIR, 'backups');
+    fs.mkdirSync(dir, { recursive: true });
+    const f = path.join(dir, 'netguard-' + new Date().toISOString().slice(0, 10) + '.db');
+    if (!fs.existsSync(f)) db.exec(`VACUUM INTO '${f.replace(/'/g, "''")}'`);
+    const old = fs.readdirSync(dir).filter((x) => /^netguard-\d{4}-\d{2}-\d{2}\.db$/.test(x)).sort().slice(0, -7);
+    for (const x of old) fs.unlinkSync(path.join(dir, x));
+  } catch (e) { console.error('backup failed:', e && e.message); }
+}
+if (process.env.NG_BACKUP !== '0') { setTimeout(backupDb, 5000).unref(); setInterval(backupDb, 6 * 3600000).unref(); }
 
 // ------------------------------------------------------------------ startup seeding (Render free plan wipes the database on restart)
 const DEMO_EMAIL = 'demo@netguard.ai';

@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Security · NetGuard AI</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<main class="wrap" style="max-width:820px">
+  <h1 style="margin:24px 0">NetGuard <span>AI</span> · Security</h1>
+  <section class="panel pad" style="display:grid;gap:14px;line-height:1.65">
+    <h2>How the service is protected</h2>
+    <p>Passwords are stored only as salted, slow hashes. Sign-in is rate-limited and locks after repeated failures. Optional 2-step verification (authenticator app or e-mail code) and a screen-lock PIN are available. Sessions use secure, HTTP-only cookies. Pages are served with strict security headers and a content-security policy. Every change you make while signed in is written to an audit log you can download as CSV from Settings.</p>
+    <h2>The agent on your machines</h2>
+    <p>The agent is a single readable Python file. It sends statistics (packet counts, connection and login-failure counts, listening ports) and never the content of your traffic. It can only block an address when you turn on enforcement, and it never blocks the machine itself, its gateway, its DNS servers or the NetGuard server. An automatic safety brake stops automatic blocking after too many blocks in one hour, so a mistake cannot lock out a whole network. The installer checks the agent file against its published checksum before installing.</p>
+    <h2>Data and backups</h2>
+    <p>Data is kept in an encrypted-at-rest volume where your host provides it. The database is backed up automatically once a day and the newest 7 backups are kept.</p>
+    <h2>Honest limits</h2>
+    <p>NetGuard AI is a monitoring and response tool. It does not replace a firewall, endpoint antivirus or your IT team, and it has not yet had an independent security audit or compliance certification. If you find a vulnerability, please report it privately to the site owner and do not publish it before it is fixed.</p>
+    <p><a class="btn" href="/" style="text-decoration:none;display:inline-flex">Back to NetGuard AI</a></p>
+  </section>
+</main>
+</body>
+</html>

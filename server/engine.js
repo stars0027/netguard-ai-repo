@@ -93,6 +93,13 @@ function addBlock(userId, { ip, reason, source = 'auto', scope = 'fleet', device
   if (demo) { scope = 'device'; }
   const existing = db.prepare('SELECT * FROM blocks WHERE user_id=? AND ip=? AND active=1 AND demo=?').get(userId, ip, demo ? 1 : 0);
   if (existing) return { block: existing, created: false };
+  // Safety brake: a bug, a spoofed flood or a wrong setting must never be able to lock a whole network out.
+  // Automatic blocks are capped per hour (AUTO_BLOCK_MAX, default 25). Manual blocks are never limited.
+  if (source === 'auto' && !demo) {
+    const max = Number(process.env.AUTO_BLOCK_MAX || 25);
+    const n = db.prepare("SELECT COUNT(*) c FROM blocks WHERE user_id=? AND source='auto' AND demo=0 AND created>?").get(userId, now() - 3600000).c;
+    if (n >= max) { log(userId, deviceId, 'WARN', `Safety brake: ${max} automatic blocks in the last hour, so ${ip} was NOT blocked. Review the alerts and block by hand if needed.`); return { block: null, created: false, limited: true }; }
+  }
   const t = now();
   const r = db.prepare('INSERT INTO blocks(user_id,device_id,ip,reason,source,scope,alert_id,active,created,expires,demo) VALUES(?,?,?,?,?,?,?,1,?,?,?)')
     .run(userId, scope === 'device' ? deviceId : null, ip, reason.slice(0, 300), source, scope, alertId, t, ttlMin > 0 ? t + ttlMin * 60000 : null, demo ? 1 : 0);
@@ -168,7 +175,8 @@ function raise(device, a) {
       const { block } = addBlock(userId, {
         ip: a.src_ip, reason: a.title, source: 'auto', scope: cfg.block_scope, deviceId: device.id, alertId: id, ttlMin: cfg.block_ttl_min,
       });
-      action = `Blocked ${a.src_ip}` + (cfg.block_scope === 'fleet' ? ' on all your devices' : ` on ${device.name}`) + (block.expires ? ` for ${cfg.block_ttl_min} min` : '');
+      action = !block ? 'Not blocked: the safety brake stopped automatic blocking (too many blocks in the last hour). Review and block by hand if you are sure.'
+        : `Blocked ${a.src_ip}` + (cfg.block_scope === 'fleet' ? ' on all your devices' : ` on ${device.name}`) + (block.expires ? ` for ${cfg.block_ttl_min} min` : '');
     }
   }
   if (action) db.prepare('UPDATE alerts SET action=? WHERE id=?').run(action, id);

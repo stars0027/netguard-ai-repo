@@ -156,3 +156,10 @@ Learned baseline and agent IP are saved in the database. LAN attackers appear ne
 
 ## v26 hardening
 Port-scan false positives fixed (only service ports and pure SYNs count; outbound 80/443 ignored in every state). Unattributed spikes must be sustained and are "medium". Baselines saved every 10 samples. Login gives one generic error. A 4-digit PIN can no longer replace an authenticator/e-mail code at sign-in. Canary traps no longer auto-block unless that trap opts in, and ignore link-preview bots. SSE and cookie parsing are crash-safe. Windows agent: no duplicate firewall rules, event-log polling in a background thread. Microphone allowed for the Copilot Talk button.
+
+## v27 business edition
+- **Safety brake:** at most `AUTO_BLOCK_MAX` (default 25) automatic blocks per hour per account; manual blocks are never limited.
+- **Audit log:** every account change is recorded (400 days) and downloadable as CSV in Settings (`GET /api/audit`, `/api/audit.csv`).
+- **Backups:** daily `VACUUM INTO` copy in `DATA_DIR/backups`, newest 7 kept (`NG_BACKUP=0` turns it off). Use a persistent disk (`render.yaml` already declares one; needs a paid plan).
+- **Installers:** Linux `curl -fsSL https://HOST/install.sh | sudo NETGUARD_KEY=ng_xxx bash`; Windows (Administrator PowerShell) `$env:NETGUARD_KEY='ng_xxx'; irm https://HOST/install.ps1 | iex`. Both verify the agent against `/agent/netguard_agent.py.sha256` before installing.
+- Pages: `/security.html`, `/terms.html`, `/privacy.html`. Set `PUBLIC_URL` to your real domain so installers point at it.

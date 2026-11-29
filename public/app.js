@@ -349,7 +349,7 @@
     } }, title,
       step1, step2, step3, step4, err, actions,
       or, sandbox,
-      el('p', { class: 'foot', style: 'margin-top:12px' }, el('a', { href: '/privacy.html' }, 'Privacy'), ' · ', el('a', { href: '#pubInfo', onclick: (e) => { e.preventDefault(); const t = document.getElementById('pubInfo'); if (t) t.scrollIntoView({ behavior: 'smooth' }); } }, 'About')));
+      el('p', { class: 'foot', style: 'margin-top:12px' }, el('a', { href: '/privacy.html' }, 'Privacy'), ' · ', el('a', { href: '/security.html' }, 'Security'), ' · ', el('a', { href: '/terms.html' }, 'Terms'), ' · ', el('a', { href: '#pubInfo', onclick: (e) => { e.preventDefault(); const t = document.getElementById('pubInfo'); if (t) t.scrollIntoView({ behavior: 'smooth' }); } }, 'About')));
     step1.append(nameLbl, el('label', {}, 'Email', email), pwf.lbl, forgot, pinLbl, inviteLbl);
     step2.append(el('p', { class: 'muted' }, 'Enter the code from your security PIN, authenticator app, or e-mail to finish signing in.'), codeLbl);
     code.required = false; email.required = true;
@@ -988,6 +988,9 @@
     current = { refresh: null, tick: null };
     return el('section', { class: 'view grid' },
       eng,
+      el('div', { class: 'panel pad' }, el('div', { class: 'head' }, el('h2', {}, 'Audit log')),
+        el('p', { class: 'muted small' }, 'Every change made in your account (sign-ins, settings, devices, blocks) is recorded with the time and address. Kept 400 days.'),
+        el('a', { class: 'btn', href: '/api/audit.csv', download: 'netguard-audit.csv' }, 'Download audit log (CSV)')),
       el('div', { class: 'panel pad' }, el('div', { class: 'head' }, el('h2', {}, 'Detection & response')), f),
       el('div', { class: 'panel pad' }, el('div', { class: 'head' }, el('h2', {}, 'Account · ' + S.me.email)), pwForm));
   }

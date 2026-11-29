@@ -396,6 +396,21 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   ok(gsite.none === true || typeof gsite.lat === 'number', 'v25: geo-site answers with a location or an explicit none');
   await call('POST', '/api/ai-engine/recalibrate', {});
   ok(tdb.prepare('SELECT base_n FROM devices WHERE id=?').get(dw25.device.id).base_n === 0, 'v25: recalibrate resets the stored baseline');
+  // ---- v26: safety brake, audit log, installers, checksum, legal pages
+  { const { db: bdb } = require('../server/db.js'); const engb = require('../server/engine.js');
+    const uid = bdb.prepare('SELECT user_id u FROM devices WHERE id=?').get(dw25.device.id).u;
+    process.env.AUTO_BLOCK_MAX = '2';
+    const r1 = engb.addBlock(uid, { ip: '203.0.113.101', reason: 't', source: 'auto' }), r2 = engb.addBlock(uid, { ip: '203.0.113.102', reason: 't', source: 'auto' }), r3 = engb.addBlock(uid, { ip: '203.0.113.103', reason: 't', source: 'auto' });
+    const r4 = engb.addBlock(uid, { ip: '203.0.113.104', reason: 't', source: 'manual' });
+    delete process.env.AUTO_BLOCK_MAX;
+    ok(r1.created && r2.created && r3.limited === true && !r3.block, 'v26: safety brake stops automatic blocks after the hourly limit');
+    ok(r4.created === true, 'v26: manual blocks are never limited'); }
+  { const a = await call('GET', '/api/audit'); ok(a.status === 200 && Array.isArray(a.data) && a.data.length > 0 && a.data.every((x) => x.action), 'v26: audit log records account changes');
+    const c = await fetch(base + '/api/audit.csv', { headers: { cookie } }).catch(() => null);
+    ok(!c || (c.status === 200 && /^time,ip,action,detail/.test(await c.text())), 'v26: audit log exports as CSV'); }
+  { const ps = await fetch(base + '/install.ps1').then((r) => r.text()); ok(/Get-FileHash/.test(ps) && /NETGUARD_KEY/.test(ps), 'v26: Windows installer checks the agent checksum');
+    const sh = await fetch(base + '/agent/netguard_agent.py.sha256').then((r) => r.text()); ok(/^[0-9a-f]{64}  netguard_agent\.py/.test(sh), 'v26: agent checksum is published');
+    for (const pg of ['security.html', 'terms.html', 'privacy.html']) ok((await fetch(base + '/' + pg)).status === 200, 'v26: ' + pg + ' is served'); }
   // ---- 4. OT ports, anomaly, dead-man
   await t2({ pps: 120, connections: [{ ip: '45.33.32.160', lport: 502, state: 'ESTABLISHED' }] });
   let alr = await call('GET', '/api/alerts'); if (!Array.isArray(alr.data)) console.log('ALERTS?', alr.status, JSON.stringify(alr.data)); let al = alr.data;
