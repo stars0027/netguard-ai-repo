@@ -304,8 +304,10 @@ function ingest(device, raw, remoteAddr) {
     // (no 'traffic dropped' alert: an idle laptop is normal, and a quiet link is not an attack)
   }
 
-  // persist the learned baseline so a server restart does not start learning from zero
-  if (!device.virtual) {
+  // persist the learned baseline so a server restart does not start learning from zero (every 10 samples, or when learning finishes)
+  st.sinceSave = (st.sinceSave || 0) + 1;
+  if (!device.virtual && (st.sinceSave >= 10 || st.learned !== st.savedLearned)) {
+    st.sinceSave = 0; st.savedLearned = st.learned;
     db.prepare('UPDATE devices SET agent_ip=?, base_n=?, base_mean=?, base_m2=?, base_var=?, base_learned=? WHERE id=?')
       .run(st.agentIp, st.n, st.mean, st.m2, st.variance, st.learned ? 1 : 0, device.id);
   }
@@ -322,14 +324,18 @@ function ingest(device, raw, remoteAddr) {
         detail: { pkts_per_s: Math.round(s.pkts), syn_per_s: Math.round(s.syns), limit: AUTO.FLOOR_PPS },
       });
     }
-    trackScan(st, s.ip, s.ports, ts);
+    // sniffer ports >= 49152 are dynamic client ports: ignore unless they are our own listening ports or OT ports
+    trackScan(st, s.ip, (s.ports || []).filter((p) => p < 49152 || (t.listening || []).some((l) => l.port === p) || OT_PORTS[p]), ts);
   }
   const perIp = new Map();
+  const listenSet = new Set((t.listening || []).map((l) => l.port));
   for (const c of t.connections) {
     if (ignorable(c.ip)) continue;
     perIp.set(c.ip, (perIp.get(c.ip) || 0) + 1);
     // only probing states count as scan evidence; normal ESTABLISHED traffic (streaming, downloads) never does
-    if (c.lport && (!c.state || ['SYN_RECV', 'TIME_WAIT', 'CLOSE_WAIT', 'NONE'].includes(c.state) || !t.agent_version)) trackScan(st, c.ip, [c.lport], ts);
+    // ...and only against one of OUR service ports (or a SYN_RECV on a low port). TIME_WAIT/CLOSE_WAIT on ephemeral ports (>= 32768) is normal client traffic.
+    if (c.lport && (!c.state || ['SYN_RECV', 'TIME_WAIT', 'CLOSE_WAIT', 'NONE'].includes(c.state) || !t.agent_version)
+      && (listenSet.has(c.lport) || (c.lport < 32768 && c.state === 'SYN_RECV') || (!t.agent_version && c.lport < 32768))) trackScan(st, c.ip, [c.lport], ts);
   }
   for (const [ip, n] of perIp) {
     if (n >= AUTO.CONN) {
@@ -369,10 +375,13 @@ function ingest(device, raw, remoteAddr) {
     });
   }
   // Statistical anomaly reported by the agent (EMA + Z-score): rate far outside its own learned normal
-  if (t.anomaly && t.anomaly.z > 3.5) {
-    const top = topSource(t, x);
+  st.anomRun = t.anomaly && t.anomaly.z > 3.5 ? (st.anomRun || 0) + 1 : 0;
+  const topA = t.anomaly && t.anomaly.z > 3.5 ? topSource(t, x) : null;
+  // an unattributed spike must be sustained (3 samples in a row) and is only 'medium'; a spike with a named source is 'high' right away
+  if (t.anomaly && t.anomaly.z > 3.5 && (topA || st.anomRun >= 3)) {
+    const top = topA;
     raise(device, {
-      type: 'anomaly', severity: 'high', src_ip: top ? top.ip : null, blockable: !!top,
+      type: 'anomaly', severity: top ? 'high' : 'medium', src_ip: top ? top.ip : null, blockable: !!top,
       title: `Statistical anomaly: ${Math.round(t.anomaly.rate)} ${t.anomaly.metric === 'conn' ? 'connections' : 'pkt/s'} vs normal ${Math.round(t.anomaly.mean)} (z=${t.anomaly.z.toFixed(1)})` + (top ? ` from ${top.ip}` : ''),
       detail: { ...t.anomaly, method: 'Welford + EMA Z-score', top_source: top },
       action: top ? null : 'Traffic burst across multiple or outbound sockets; no single external attacker IP isolated.',

@@ -153,3 +153,6 @@ Detection no longer uses editable thresholds (warm-up 15 samples, 4 sigma above 
 
 ## v25
 Learned baseline and agent IP are saved in the database. LAN attackers appear near "Your network" on the map. The agent blocks rogue LAN IPs by default (`--no-lan-block` turns it off), restarts itself on Windows, and ignores ports 49152+ as scan evidence. Repeated alerts for the same IP merge into one with a count. Sign-up works without a mail service unless `REQUIRE_EMAIL_VERIFY=1`. Set `CF_PROXY=1` only if the site is behind Cloudflare.
+
+## v26 hardening
+Port-scan false positives fixed (only service ports and pure SYNs count; outbound 80/443 ignored in every state). Unattributed spikes must be sustained and are "medium". Baselines saved every 10 samples. Login gives one generic error. A 4-digit PIN can no longer replace an authenticator/e-mail code at sign-in. Canary traps no longer auto-block unless that trap opts in, and ignore link-preview bots. SSE and cookie parsing are crash-safe. Windows agent: no duplicate firewall rules, event-log polling in a background thread. Microphone allowed for the Copilot Talk button.

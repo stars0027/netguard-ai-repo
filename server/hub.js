@@ -11,9 +11,9 @@ function emit(userId, event, data) {
   const set = clients.get(userId);
   if (!set) return;
   const msg = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-  for (const res of set) res.write(msg);
+  for (const res of [...set]) { try { res.write(msg); } catch { set.delete(res); } }
 }
 const listeners = (userId) => (clients.get(userId) || new Set()).size;
-setInterval(() => { for (const set of clients.values()) for (const res of set) res.write(': keepalive\n\n'); }, 20000).unref();
+setInterval(() => { for (const set of clients.values()) for (const res of [...set]) { try { res.write(': keepalive\n\n'); } catch { set.delete(res); } } }, 20000).unref();
 
 module.exports = { addClient, emit, listeners };

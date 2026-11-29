@@ -9,7 +9,7 @@ const geo = require('./geo');
 
 const last = new Map(); // "userId|key" -> time
 setInterval(() => { const t = now(); for (const [k, v] of last) if (t - v > 3600000) last.delete(k); }, 600000).unref();
-const LABEL = { flood: 'Traffic flood', syn_flood: 'SYN flood', port_scan: 'Port scan', brute_force: 'Brute force', conn_flood: 'Connection flood', ot_probe: 'Industrial (OT/PLC) port probe', anomaly: 'Statistical traffic anomaly', heartbeat_lost: 'Agent heartbeat lost', device_offline: 'Device offline', exposure: 'Exposed service', physical: 'Physical event', canary: 'Canary trap hit' };
+const LABEL = { exposed_service: 'Exposed service', exposed_port: 'Exposed service', flood: 'Traffic flood', syn_flood: 'SYN flood', port_scan: 'Port scan', brute_force: 'Brute force', conn_flood: 'Connection flood', ot_probe: 'Industrial (OT/PLC) port probe', anomaly: 'Statistical traffic anomaly', heartbeat_lost: 'Agent heartbeat lost', device_offline: 'Device offline', exposure: 'Exposed service', physical: 'Physical event', canary: 'Canary trap hit' };
 const clip = (x, n = 120) => String(x == null ? '' : x).replace(/[\r\n]+/g, ' ').slice(0, n);
 
 async function maybeSend(row, device) {

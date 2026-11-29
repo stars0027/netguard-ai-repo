@@ -152,7 +152,7 @@
           if (my !== anim) return;
           const f = clamp((t - t0) / (dur * 1000), 0, 1), e = f < 0.5 ? 2 * f * f : 1 - Math.pow(-2 * f + 2, 2) / 2;
           lat = a.lat + (toLat - a.lat) * e; lon = ((a.lon + dLon * e + 540) % 360) - 180; z = clamp(a.z + (toZ - a.z) * e - Math.sin(Math.PI * f) * bump, MINZ, MAXZ);
-          size(); drawTiles(); drawMarkers();
+          size(); drawLand(); drawTiles(); drawMarkers();
           if (f < 1) requestAnimationFrame(step);
         };
         requestAnimationFrame(step);

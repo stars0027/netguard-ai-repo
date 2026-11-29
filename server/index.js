@@ -25,7 +25,7 @@ const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; cha
 const HEADERS = {
   'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; media-src 'self' blob: data:; img-src 'self' data: https://*.arcgisonline.com https://tile.openstreetmap.org; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
   'X-Content-Type-Options': 'nosniff', 'X-Frame-Options': 'DENY', 'Referrer-Policy': 'strict-origin-when-cross-origin',
-  'Cross-Origin-Opener-Policy': 'same-origin', 'Permissions-Policy': 'geolocation=(), camera=(), microphone=()',
+  'Cross-Origin-Opener-Policy': 'same-origin', 'Permissions-Policy': 'geolocation=(), camera=(), microphone=(self)',
 };
 if (SECURE) HEADERS['Strict-Transport-Security'] = 'max-age=31536000; includeSubDomains';
 
@@ -179,7 +179,11 @@ const noteFail = (ip) => { const f = fails.get(ip) || { n: 0, until: 0 }; if (f.
 setInterval(() => { for (const [k, f] of fails) if (f.until < now() && !f.n) fails.delete(k); }, 600000).unref();
 const tickets = new Map(); // second-step tickets: token -> { uid, exp, tries, otp }
 setInterval(() => { for (const [k, t] of tickets) if (t.exp < now()) tickets.delete(k); }, 60000).unref();
-const methodsOf = (u) => [u.pin_hash ? 'pin' : null, u.totp_on ? 'totp' : null, u.email_otp && (mailer.mailReady() || twofa.smtpReady()) ? 'email' : null].filter(Boolean);
+// a 4-digit screen-lock PIN is NOT a second factor when a real one (authenticator app or e-mail code) is on: it can never replace them at sign-in
+const methodsOf = (u) => {
+  const strong = [u.totp_on ? 'totp' : null, u.email_otp && (mailer.mailReady() || twofa.smtpReady()) ? 'email' : null].filter(Boolean);
+  return strong.length ? strong : (u.pin_hash ? ['pin'] : []);
+};
 const startSession = (res, uid, extra = {}) => {
   db.prepare('UPDATE users SET last_login=? WHERE id=?').run(now(), uid);
   send(res, 200, { ok: true, ...extra }, { 'Set-Cookie': auth.cookieHeader(auth.createSession(uid), SECURE) });
@@ -201,8 +205,9 @@ route('POST', '/api/auth/login', 'public', async (req, res, ctx) => {
   const ef = efails.get(em);
   if (ef && ef.until > now()) throw bad(`Too many wrong passwords for this account. Try again in ${Math.ceil((ef.until - now()) / 60000)} minute(s), or use Forgot password.`, 429);
   const u = db.prepare('SELECT * FROM users WHERE email=?').get(em);
-  if (!u) { auth.verifyPassword('x', 's1$AAAAAAAAAAAAAAAAAAAAAA==$' + 'A'.repeat(86)); noteFail(ctx.ip); throw bad("Account not found for this email. Click 'CREATE AN ACCOUNT' below.", 401); }
-  if (!auth.verifyPassword(String(ctx.body.password || ''), u.pass_hash)) { noteFail(ctx.ip); noteEmailFail(em); throw bad('Incorrect password. Click the eye icon to verify your typing.', 401); }
+  // the same answer for "no such account" and "wrong password", so nobody can find out which e-mails are registered
+  if (!u) { auth.verifyPassword('x', 's1$AAAAAAAAAAAAAAAAAAAAAA==$' + 'A'.repeat(86)); noteFail(ctx.ip); noteEmailFail(em); throw bad('Invalid email or password.', 401); }
+  if (!auth.verifyPassword(String(ctx.body.password || ''), u.pass_hash)) { noteFail(ctx.ip); noteEmailFail(em); throw bad('Invalid email or password.', 401); }
   fails.delete(ctx.ip); efails.delete(em);
   if (!u.email_verified) return send(res, 200, { verify_email: true, ticket: await sendVerifyCode(u.id, u.email), email: u.email });
   const methods = methodsOf(u);
@@ -268,7 +273,8 @@ route('POST', '/api/auth/verify', 'public', async (req, res, ctx) => {
   if (++t.tries > 5) { tickets.delete(String(ctx.body.ticket)); throw bad('Too many wrong codes. Sign in again.', 429); }
   const u = db.prepare('SELECT * FROM users WHERE id=?').get(t.uid);
   const code = String(ctx.body.code || '').replace(/\s/g, '');
-  const good = u && ((u.pin_hash && /^\d{4}$/.test(code) && auth.verifyPassword(code, u.pin_hash))
+  const strong = !!(u && (u.totp_on || t.otp));
+  const good = u && ((!strong && u.pin_hash && /^\d{4}$/.test(code) && auth.verifyPassword(code, u.pin_hash))
     || (u.totp_on && twofa.verifyTotp(u.totp_secret, code))
     || (t.otp && /^\d{6}$/.test(code) && crypto.timingSafeEqual(Buffer.from(t.otp), Buffer.from(code))));
   if (!good) throw bad('Wrong code. Check your PIN, authenticator app or e-mail.', 401);
@@ -604,7 +610,7 @@ route('GET', '/api/alerts.csv', 'user', async (req, res, ctx) => {
 });
 
 // ------------------------------------------------------------------ IP inspector, threat hunt, copilot
-const LABEL = { flood: 'traffic flood', port_scan: 'port scan', brute_force: 'brute-force login', conn_flood: 'connection flood', exposed_port: 'exposed service', physical_anomaly: 'physical event', traffic_drop: 'traffic drop', device_offline: 'device offline', canary: 'canary trap', ot_probe: 'industrial PLC probe', anomaly: 'statistical anomaly', heartbeat_lost: 'agent heartbeat lost', syn_flood: 'SYN flood' };
+const LABEL = { flood: 'traffic flood', port_scan: 'port scan', brute_force: 'brute-force login', conn_flood: 'connection flood', exposed_port: 'exposed service', exposed_service: 'exposed service', physical_anomaly: 'physical event', traffic_drop: 'traffic drop', device_offline: 'device offline', canary: 'canary trap', ot_probe: 'industrial PLC probe', anomaly: 'statistical anomaly', heartbeat_lost: 'agent heartbeat lost', syn_flood: 'SYN flood' };
 const lab = (t) => LABEL[t] || String(t).replace(/_/g, ' ');
 const ago = (ts) => { const m = Math.round((now() - ts) / 60000); return m < 1 ? 'just now' : m < 90 ? m + ' min ago' : m < 2880 ? Math.round(m / 60) + ' h ago' : Math.round(m / 1440) + ' days ago'; };
 function ipReport(u, ip) {
@@ -659,7 +665,7 @@ route('GET', '/api/hunt', 'user', async (req, res, ctx) => {
 
 // Bilingual (English + Tamil) rule-based security assistant. It answers only from this user's own data
 // (no outside AI service). It can also propose actions (block, trust, lockdown) that the user confirms with one click.
-const TA_TYPE = { flood: 'போக்குவரத்து வெள்ளம்', port_scan: 'போர்ட் ஸ்கேன்', brute_force: 'கடவுச்சொல் ஊகித்தல் (brute force)', conn_flood: 'இணைப்பு வெள்ளம்', exposed_port: 'திறந்த சேவை', physical_anomaly: 'உடல் சார்ந்த நிகழ்வு', traffic_drop: 'போக்குவரத்து வீழ்ச்சி', device_offline: 'சாதனம் ஆஃப்லைன்', canary: 'கேனரி பொறி' };
+const TA_TYPE = { flood: 'போக்குவரத்து வெள்ளம்', port_scan: 'போர்ட் ஸ்கேன்', brute_force: 'கடவுச்சொல் ஊகித்தல் (brute force)', conn_flood: 'இணைப்பு வெள்ளம்', exposed_port: 'திறந்த சேவை', exposed_service: 'திறந்த சேவை', physical_anomaly: 'உடல் சார்ந்த நிகழ்வு', traffic_drop: 'போக்குவரத்து வீழ்ச்சி', device_offline: 'சாதனம் ஆஃப்லைன்', canary: 'கேனரி பொறி' };
 const TA_FIX = {
   'Review and resolve them on the Alerts page': 'Alerts பக்கத்தில் அவற்றைப் பார்த்து தீர்க்கவும்',
   'Acknowledge or resolve them on the Alerts page': 'Alerts பக்கத்தில் அவற்றை ஏற்கவும் அல்லது தீர்க்கவும்',
@@ -916,19 +922,22 @@ route('POST', '/api/sim/reset', 'user', async (req, res, ctx) => { sim.reset(ctx
 
 // ------------------------------------------------------------------ canary traps (honeytokens)
 // A trap URL looks like a forgotten admin link. Nobody legitimate ever opens it, so whoever does is flagged and blocked.
-route('GET', '/api/canaries', 'user', async (req, res, ctx) => send(res, 200, db.prepare('SELECT id,token,label,hits,last_hit,created FROM canaries WHERE user_id=? ORDER BY id DESC').all(ctx.user.id)));
+route('GET', '/api/canaries', 'user', async (req, res, ctx) => send(res, 200, db.prepare('SELECT id,token,label,hits,last_hit,created,auto_block FROM canaries WHERE user_id=? ORDER BY id DESC').all(ctx.user.id)));
 route('POST', '/api/canaries', 'user', async (req, res, ctx) => {
   const label = String(ctx.body.label || '').trim().slice(0, 60) || 'Trap link';
   if (db.prepare('SELECT COUNT(*) c FROM canaries WHERE user_id=?').get(ctx.user.id).c >= 20) throw bad('You can have up to 20 traps');
   const token = crypto.randomBytes(9).toString('base64url');
-  db.prepare('INSERT INTO canaries(user_id,token,label,created) VALUES(?,?,?,?)').run(ctx.user.id, token, label, now());
+  db.prepare('INSERT INTO canaries(user_id,token,label,created,auto_block) VALUES(?,?,?,?,?)').run(ctx.user.id, token, label, now(), ctx.body.auto_block ? 1 : 0);
   send(res, 201, { token, label });
 });
 route('DELETE', '/api/canaries/:id', 'user', async (req, res, ctx) => {
   db.prepare('DELETE FROM canaries WHERE id=? AND user_id=?').run(Number(ctx.params.id), ctx.user.id);
   send(res, 200, { ok: true });
 });
+// chat apps, mail scanners and search bots fetch every link they see; that is not an attacker, so it never raises an alert or a block
+const PREVIEW_BOT = /slackbot|facebookexternalhit|whatsapp|twitterbot|telegrambot|discordbot|linkedinbot|googlebot|bingbot|skypeuripreview|microsoft office|outlook|teams|safelinks|barracuda|proofpoint|mimecast|urlscan|preview/i;
 function triggerCanary(c, ip, ua) {
+  if (PREVIEW_BOT.test(String(ua || ''))) return;
   const t = now(), u = c.user_id, cfg = getSettings(u);
   db.prepare('UPDATE canaries SET hits=hits+1,last_hit=? WHERE id=?').run(t, c.id);
   const recent = db.prepare("SELECT id FROM alerts WHERE user_id=? AND type='canary' AND src_ip=? AND created>?").get(u, ip, t - 60000);
@@ -940,7 +949,8 @@ function triggerCanary(c, ip, ua) {
   let action = 'Trap triggered. Anyone opening it is probing where they should not be.';
   const why = engine.protectedReason(u, ip);
   if (why) action = `Not blocked: ${why}`;
-  else if (cfg.auto_block) { engine.addBlock(u, { ip, reason: title, source: 'auto', scope: 'fleet', alertId: id, ttlMin: cfg.block_ttl_min }); action = `Blocked ${ip} on all your devices`; }
+  else if (cfg.auto_block && c.auto_block) { engine.addBlock(u, { ip, reason: title, source: 'auto', scope: 'fleet', alertId: id, ttlMin: cfg.block_ttl_min }); action = `Blocked ${ip} on all your devices`; }
+  else if (cfg.auto_block) action = 'Trap triggered. Auto-block is off for this trap (turn it on for traps that only attackers could ever find).';
   db.prepare('UPDATE alerts SET action=? WHERE id=?').run(action, id);
   const arow = db.prepare('SELECT * FROM alerts WHERE id=?').get(id);
   hub.emit(u, 'alert', engine.publicAlert(arow));

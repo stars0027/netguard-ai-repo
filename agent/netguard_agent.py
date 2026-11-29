@@ -137,8 +137,8 @@ def sockets(trusted, scans=None):
                 ip = valid_ip(c.raddr.ip)
                 if not ip or ip in trusted or ipaddress.ip_address(ip).is_loopback:
                     continue
-                if c.status == "ESTABLISHED" and c.raddr.port in (80, 443) and c.laddr.port not in listen_ports:
-                    continue  # our own browser/app talking to a website or CDN
+                if c.raddr.port in (80, 443) and c.laddr.port not in listen_ports:
+                    continue  # our own browser/app talking to a website or CDN (any state, incl. TIME_WAIT / CLOSE_WAIT)
                 if c.status == "SYN_RECV":
                     syn[ip] += 1
                 # probing evidence: inbound peer in a half-open/closing state against one of OUR ports
@@ -188,7 +188,8 @@ class Sniffer(threading.Thread):
                     d = self.data[src]
                     d["pkts"] += 1
                     d["syns"] += 1 if syn else 0
-                    if dport and len(d["ports"]) < 300:
+                    # only a pure SYN is a new connection attempt; return traffic to our ephemeral client ports is never scan evidence
+                    if syn and dport and len(d["ports"]) < 300:
                         d["ports"].add(dport)
             except Exception:
                 time.sleep(0.01)
@@ -268,6 +269,33 @@ class WinAuth:
         except Exception:
             self.ok = False
         return dict(out)
+
+
+class BackgroundPoll:
+    """Runs a slow poller (wevtutil) in its own thread so it can never stall the 2-second telemetry loop."""
+    def __init__(self, inner, every=5.0):
+        self.inner, self.every = inner, every
+        self.lock, self.acc = threading.Lock(), collections.Counter()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    @property
+    def ok(self):
+        return self.inner.ok
+
+    def _run(self):
+        while True:
+            time.sleep(self.every)
+            try:
+                got = self.inner.poll()
+                with self.lock:
+                    self.acc.update(got or {})
+            except Exception:
+                pass
+
+    def poll(self):
+        with self.lock:
+            out, self.acc = dict(self.acc), collections.Counter()
+        return out
 
 
 class JournalAuth:
@@ -382,6 +410,8 @@ class Firewall:
                 return r.returncode == 0
             return True
         if self.kind == "netsh":
+            if self._run("netsh", "advfirewall", "firewall", "show", "rule", f"name={RULE_PREFIX}{ip}").returncode == 0:
+                return True  # rule already exists (e.g. after an agent restart): never add duplicates
             r = self._run("netsh", "advfirewall", "firewall", "add", "rule", f"name={RULE_PREFIX}{ip}",
                           "dir=in", "action=block", f"remoteip={ip}")
             return r.returncode == 0
@@ -562,7 +592,7 @@ def main():
             else:
                 auth_tail = None
     elif SYSTEM == "Windows":
-        auth_tail = WinAuth()
+        auth_tail = BackgroundPoll(WinAuth())
         log("watching Windows Security log (Event ID 4625) for failed logons" if auth_tail.ok else "cannot read the Security log: run as Administrator for login monitoring")
     trusted = build_trusted(protected)
     scans = ScanTracker()

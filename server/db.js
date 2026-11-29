@@ -132,6 +132,7 @@ if (!db.prepare('SELECT 1 FROM migrations WHERE name=?').get('v23_false_alerts')
 // devices created from now on start in 'monitor' (dry run) until the owner switches them on.
 addCol("ALTER TABLE devices ADD COLUMN mode TEXT NOT NULL DEFAULT 'live'");
 // v25: learned baseline + agent public IP survive server restarts
+addCol('ALTER TABLE canaries ADD COLUMN auto_block INTEGER NOT NULL DEFAULT 0');
 addCol('ALTER TABLE devices ADD COLUMN agent_ip TEXT');
 addCol('ALTER TABLE devices ADD COLUMN base_n INTEGER NOT NULL DEFAULT 0');
 addCol('ALTER TABLE devices ADD COLUMN base_mean REAL NOT NULL DEFAULT 0');

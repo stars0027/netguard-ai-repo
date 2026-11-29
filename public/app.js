@@ -152,11 +152,11 @@
     }
   }
   async function refreshStats() { try { S.stats = await api('GET', '/api/stats'); S.statsErr = false; } catch { S.statsErr = true; } updateNavBadge(); if (current.tick) current.tick(); }
-  async function loadDevices() { S.devices = (await api('GET', '/api/devices')); if (!S.sel || !realDevices().find((d) => d.id === S.sel)) S.sel = realDevices()[0] ? realDevices()[0].id : null; }
+  async function loadDevices() { S.devices = (await api('GET', '/api/devices')); for (const d of S.devices) if (d.live && !S.live[d.id]) S.live[d.id] = { device_id: d.id, pps: d.live.pps, baseline: d.live.baseline, status: d.live.state, enforce: d.enforce, ts: d.last_seen }; if (!S.sel || !realDevices().find((d) => d.id === S.sel)) S.sel = realDevices()[0] ? realDevices()[0].id : null; }
   async function loadAlerts() { try { S.alerts = await api('GET', '/api/alerts?limit=200'); S.alertsState = 'ok'; } catch { S.alertsState = 'error'; } }
   async function loadDemo() { try { [S.demoAlerts, S.demoLogs] = await Promise.all([api('GET', '/api/alerts?demo=1&limit=30'), api('GET', '/api/logs?demo=1&limit=40')]); } catch { /* demo panel just stays empty */ } }
   async function loadInsights() { try { S.ins = await api('GET', '/api/insights'); if (current.insights) current.insights(); } catch { /* ignore */ } }
-  const TYPE_LABEL = { flood: 'Traffic flood', port_scan: 'Port scan', brute_force: 'Brute force', conn_flood: 'Connection flood', syn_flood: 'SYN flood', exposed_port: 'Exposed service', physical_anomaly: 'Physical event', traffic_drop: 'Traffic drop', device_offline: 'Device offline', canary: 'Canary trap', ot_probe: 'Industrial PLC probe', anomaly: 'Statistical anomaly', heartbeat_lost: 'Agent heartbeat lost' };
+  const TYPE_LABEL = { flood: 'Traffic flood', port_scan: 'Port scan', brute_force: 'Brute force', conn_flood: 'Connection flood', syn_flood: 'SYN flood', exposed_port: 'Exposed service', exposed_service: 'Exposed service', physical_anomaly: 'Physical event', traffic_drop: 'Traffic drop', device_offline: 'Device offline', canary: 'Canary trap', ot_probe: 'Industrial PLC probe', anomaly: 'Statistical anomaly', heartbeat_lost: 'Agent heartbeat lost' };
   const typeLabel = (t) => TYPE_LABEL[t] || String(t).replace(/_/g, ' ');
   // sound + browser notification when something serious happens (opt-in, remembered per browser)
   const soundOn = () => { try { return localStorage.getItem('ng_sound') === '1'; } catch { return false; } };
@@ -172,7 +172,7 @@
     try { if (document.hidden && 'Notification' in window && Notification.permission === 'granted') new Notification('NetGuard AI: ' + a.title, { body: a.action || a.severity }); } catch { /* ignore */ }
   }
   // spoken alerts in English and Tamil (uses the voices installed on the device; Tamil needs a Tamil voice)
-  const TA_ALERT = { flood: 'போக்குவரத்து வெள்ளம்', port_scan: 'போர்ட் ஸ்கேன்', brute_force: 'கடவுச்சொல் ஊகித்தல்', conn_flood: 'இணைப்பு வெள்ளம்', syn_flood: 'SYN வெள்ளம்', exposed_port: 'திறந்த சேவை', physical_anomaly: 'உடல் சார்ந்த நிகழ்வு', traffic_drop: 'போக்குவரத்து வீழ்ச்சி', device_offline: 'சாதனம் ஆஃப்லைன்', ot_probe: 'தொழிற்சாலை PLC ஆய்வு', anomaly: 'புள்ளியியல் முரண்பாடு', heartbeat_lost: 'Agent இதயத்துடிப்பு நின்றது', canary: 'கேனரி பொறி திறக்கப்பட்டது' };
+  const TA_ALERT = { flood: 'போக்குவரத்து வெள்ளம்', port_scan: 'போர்ட் ஸ்கேன்', brute_force: 'கடவுச்சொல் ஊகித்தல்', conn_flood: 'இணைப்பு வெள்ளம்', syn_flood: 'SYN வெள்ளம்', exposed_port: 'திறந்த சேவை', exposed_service: 'திறந்த சேவை', physical_anomaly: 'உடல் சார்ந்த நிகழ்வு', traffic_drop: 'போக்குவரத்து வீழ்ச்சி', device_offline: 'சாதனம் ஆஃப்லைன்', ot_probe: 'தொழிற்சாலை PLC ஆய்வு', anomaly: 'புள்ளியியல் முரண்பாடு', heartbeat_lost: 'Agent இதயத்துடிப்பு நின்றது', canary: 'கேனரி பொறி திறக்கப்பட்டது' };
   const voiceMode = () => { try { return localStorage.getItem('ng_voice') || 'both'; } catch { return 'both'; } };
   function sayLine(text, lang) {
     const u = new SpeechSynthesisUtterance(text); u.lang = lang; u.rate = 1; u.volume = 0.9;
@@ -650,7 +650,14 @@
     function paintLogs() {
       logs.replaceChildren(...S.logs.slice().reverse().map((l) => el('div', { class: 'row ' + l.level }, el('span', { class: 't' }, fmtTime(l.ts)), el('span', { class: 'l' }, l.level), el('span', { class: 'm' }, l.msg))));
     }
+    function syncSel() { // keep the device list in step with devices that come online or are added while this page is open
+      const ids = realDevices().map((d) => d.id).join(',');
+      if (devSel.dataset.ids === ids) return;
+      devSel.dataset.ids = ids;
+      devSel.replaceChildren(...realDevices().map((d) => el('option', { value: d.id, selected: d.id === S.sel }, d.name)));
+    }
     function tick() {
+      syncSel();
       const live = S.live[S.sel], dev = S.devices.find((d) => d.id === S.sel);
       const set = (id, text, tone) => { const n = document.getElementById(id); if (n) { n.textContent = text; if (tone) n.dataset.tone = tone; } };
       const status = live ? live.status : dev && dev.status === 'online' ? 'nominal' : 'offline';
@@ -1170,7 +1177,7 @@
     paintUi(true);
     return el('section', { class: 'view grid' }, el('div', { class: 'panel pad copilot' },
       el('div', { class: 'head' }, el('h2', {}, 'AI Copilot'), el('span', { class: 'meta' }, badge, el('label', { class: 'check', style: 'margin:0 10px' }, readChk, ui().read), el('span', { style: 'margin-right:6px' }, 'Language'), langSel)),
-      log, chipsBox,
+      basicCard, log, chipsBox,
       el('form', { class: 'inline', onsubmit: (e) => { e.preventDefault(); ask(input.value); } }, el('label', {}, labelTxt, input), talkBtn, askBtn)));
   }
 
@@ -1307,7 +1314,7 @@
 
   // ------------------------------------------------------------------ canary traps + security toolkit (used by the Tools page)
   function canaryPanel() {
-    const list = el('div', {}), label = el('input', { type: 'text', maxlength: 60, placeholder: 'e.g. Fake admin panel', 'aria-label': 'Trap name' });
+    const list = el('div', {}), label = el('input', { type: 'text', maxlength: 60, placeholder: 'e.g. Fake admin panel', 'aria-label': 'Trap name' }), ab = el('input', { type: 'checkbox' });
     async function paint() {
       const rows = await api('GET', '/api/canaries');
       list.replaceChildren(...(rows.length ? rows.map((c) => { const url = location.origin + '/c/' + c.token; return el('div', { class: 'trap' },
@@ -1318,7 +1325,7 @@
     paint();
     return el('div', { class: 'panel pad' }, el('div', { class: 'head' }, el('h2', {}, 'Canary traps')),
       el('p', { class: 'muted', style: 'margin-bottom:10px;max-width:75ch' }, 'A trap is a link no real person should ever open. Hide it in a fake admin page, a robots.txt entry or a decoy file. The moment someone opens it, NetGuard raises a critical alert and blocks their IP. The link always looks like an ordinary missing page, so attackers learn nothing.'),
-      el('form', { class: 'inline', onsubmit: async (e) => { e.preventDefault(); try { await api('POST', '/api/canaries', { label: label.value }); label.value = ''; paint(); } catch (x) { toast(x.message, true); } } }, el('label', {}, 'Trap name', label), el('button', { class: 'btn primary', type: 'submit' }, 'Create trap')), list);
+      el('form', { class: 'inline', onsubmit: async (e) => { e.preventDefault(); try { await api('POST', '/api/canaries', { label: label.value, auto_block: ab.checked }); label.value = ''; ab.checked = false; paint(); } catch (x) { toast(x.message, true); } } }, el('label', {}, 'Trap name', label), el('label', { class: 'check' }, ab, ' Auto-block visitors (only for links no real person or chat app would open)'), el('button', { class: 'btn primary', type: 'submit' }, 'Create trap')), list);
   }
   function toolkitPanel() {
     // password lab
