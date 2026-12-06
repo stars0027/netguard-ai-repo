@@ -179,3 +179,11 @@ Port-scan false positives fixed (only service ports and pure SYNs count; outboun
 - Incident "Replay & evidence": scrubber replays probe → trap → program → firewall block.
 - Port cloaking: choose ports per device (e.g. 22, 3389); the agent (`--enforce`) closes them to everyone; "Unlock for my IP (10 min)" opens them for the owner and closes them again by itself.
 - Signed evidence: `GET /api/incidents/:id/evidence` (JSON or `?format=html`) with SHA-256 + server HMAC; `POST /api/evidence/verify` checks a pack. Key file: `DATA_DIR/evidence.key` (back it up).
+
+## v30 – Hunter-Killer Edition
+- Ghost shell: the agent reports shells, script tools, Office apps, netcat (and bash/sh under a web or database server) that connect to an outside address, even on 80/443.
+- Swarm recon: 24-hour memory per /24 (IPv4) or /48 (IPv6) catches slow and distributed scans (memory is in RAM; it resets on server restart).
+- Data exfiltration: upload (tx) and download (rx) rates are tracked apart; sustained upload far above normal is flagged, stricter at night. Night window: env `NG_NIGHT` (default `22-06`), judged by the agent's local hour.
+- Backdoor watcher: cron, systemd, SSH keys (Linux); Run keys and scheduled tasks (Windows), checked every 30 s. Turn off with `--no-persist-watch`.
+- Anti-tamper: removed NETGUARD chain raises `tamper_attempt` and is restored; SIGTERM sends a last-breath alarm (`--no-tamper-alert` for planned maintenance).
+- Kill-chain bar in each incident, DEFCON 5→1 badge on the dashboard, Tamil labels and Copilot explanations for the new alert types.

@@ -29,7 +29,7 @@ const RISKY_PORTS = {
 const AUTO = { WARMUP: 15, SIGMA: 4.0, FLOOR_PPS: 500, EXTREME_PPS: 1500, SCAN_PORTS: 15, AUTH_FAILS: 6, SYN_RECV: 50, CONN: 100, EMA_ALPHA: 0.05 };
 const K = { low: 6, medium: 4, high: 3 };
 // v28: plain-language explanations, incident grouping, batched metric writes
-const TYPE_NAMES = { port_scan: 'Port scan', brute_force: 'Password guessing', flood: 'Traffic flood', syn_flood: 'SYN flood', conn_flood: 'Connection flood', anomaly: 'Unusual traffic', ot_probe: 'Factory-system probe', exposed_service: 'Exposed service', decoy_port: 'Decoy trap touched', decoy_file: 'Ransomware tripwire', canary: 'Trap link opened', device_offline: 'Device offline', heartbeat_lost: 'Agent went silent' };
+const TYPE_NAMES = { port_scan: 'Port scan', brute_force: 'Password guessing', flood: 'Traffic flood', syn_flood: 'SYN flood', conn_flood: 'Connection flood', anomaly: 'Unusual traffic', ot_probe: 'Factory-system probe', exposed_service: 'Exposed service', decoy_port: 'Decoy trap touched', decoy_file: 'Ransomware tripwire', canary: 'Trap link opened', device_offline: 'Device offline', heartbeat_lost: 'Agent went silent', ghost_shell: 'Ghost shell (hidden remote control)', swarm_recon: 'Distributed slow scan', data_exfiltration: 'Data leaving the network', backdoor_persistence: 'New backdoor / startup entry', tamper_attempt: 'Protection tampered with' };
 const WHY = {
   port_scan: 'This address tried many different doors (ports) on your device within seconds. That is how attackers look for a way in.',
   brute_force: 'This address failed to log in many times in a row. That looks like someone guessing passwords.',
@@ -41,6 +41,13 @@ const WHY = {
   decoy_port: 'This address connected to a fake service that NetGuard set up as a trap. No real user has any reason to do that.',
   canary: 'This address opened a trap link that only someone snooping around would find.',
 };
+Object.assign(WHY, {
+  ghost_shell: 'A program that normally never talks to strangers (a shell, script tool or Office app) opened a connection to an outside address. That is how attackers keep remote control of a machine, even over normal web ports.',
+  swarm_recon: 'Several addresses from one network block, or one address over many hours, quietly tried different ports. Slow, spread-out scanning is used to avoid being noticed.',
+  data_exfiltration: 'This device is sending far more data out than it normally does, and much more than it receives. That can mean files are being copied out.',
+  backdoor_persistence: 'A new or changed startup entry (scheduled job, startup key or SSH key) appeared. Attackers add these so they can come back after a restart.',
+  tamper_attempt: 'Someone stopped the NetGuard agent or removed its firewall rules. Attackers do this just before they act.',
+});
 const plainReason = (type) => WHY[type] || 'NetGuard saw this address behave like an attacker.';
 const SEVR = { low: 1, medium: 2, high: 3, critical: 4, info: 0 };
 function attachIncident(userId, device, a, alertId, t, demo) {
@@ -283,6 +290,7 @@ function normalize(raw) {
     pps: clamp(r.pps, 0, 1e8, 0), hostname: str(r.hostname, 100), os: str(r.os, 60), agent_version: str(r.agent_version, 20),
     enforce: !!r.enforce, interval: clamp(r.interval, 1, 60, 2), power: str(r.power, 20),
     decoy_hits: [], decoy_files: null, isolated: typeof r.isolated === 'string' ? r.isolated.slice(0, 20) : '', cloak_state: typeof r.cloak_state === 'string' ? r.cloak_state.slice(0, 12) : '',
+    tx_bps: clamp(r.tx_bps, 0, 1e12, 0), rx_bps: clamp(r.rx_bps, 0, 1e12, 0), local_hour: Number.isInteger(r.local_hour) && r.local_hour >= 0 && r.local_hour < 24 ? r.local_hour : null, top_out: str(r.top_out, 40), ghosts: [], persist: [],
     sources: [], connections: [], listening: [], auth_failures: {}, own_ips: [], enforced: [], syn_recv: {}, scans: {}, ot_hits: {}, anomaly: null,
   };
   for (const s of arr(r.sources, 500)) {
@@ -296,6 +304,8 @@ function normalize(raw) {
     const ip = cleanIp(c && c.ip); if (!ip) continue;
     t.connections.push({ ip, lport: clamp(c.lport, 0, 65535, 0), state: str(c.state, 16), proc: str(c.proc, 40) });
   }
+  for (const g of arr(r.ghosts, 20)) { const ip = cleanIp(g && g.ip); if (ip && g) t.ghosts.push({ ip, proc: str(g.proc, 40), parent: str(g.parent, 40), kind: str(g.kind, 12), port: clamp(g.port, 0, 65535, 0) }); }
+  for (const x of arr(r.persist, 20)) if (x && x.where) t.persist.push({ where: str(x.where, 200), change: x.change === 'modified' ? 'modified' : 'new' });
   for (const l of arr(r.listening, 500)) {
     t.listening.push({ port: clamp(l && l.port, 0, 65535, 0), addr: str(l && l.addr, 45), proc: str(l && l.proc, 40) });
   }
@@ -453,6 +463,37 @@ function ingest(device, raw, remoteAddr) {
       });
     }
   }
+  swarmSweep(device, ts);
+  // ---- ghost shell: shells / scripting tools / Office apps / netcat talking to an outside address (even on 80/443)
+  for (const g of t.ghosts) {
+    if (ignorable(g.ip) || isPrivateIp(g.ip) || !['shell', 'script', 'office', 'netcat', 'webshell'].includes(g.kind)) continue;
+    raise(device, { type: 'ghost_shell', severity: g.kind === 'webshell' || g.kind === 'netcat' ? 'critical' : 'high', src_ip: g.ip, blockable: true,
+      title: `Ghost shell: ${g.proc}${g.parent ? ' (started by ' + g.parent + ')' : ''} connected out to ${g.ip}:${g.port}`,
+      detail: { procs: [g.proc], parent: g.parent, kind: g.kind, port: g.port, direction: 'outbound' },
+      action: 'A program that should not talk to the internet did. Isolate this device, then check what started it.' });
+  }
+  // ---- data theft: sustained upload far above this device's normal, stricter at night (agent's local hour; window 22-06 unless NG_NIGHT says otherwise)
+  { const [n0, n1] = String(process.env.NG_NIGHT || '22-06').split('-').map(Number);
+    const hr = t.local_hour != null ? t.local_hour : new Date(ts).getUTCHours();
+    const night = n0 > n1 ? (hr >= n0 || hr < n1) : (hr >= n0 && hr < n1);
+    const tx = t.tx_bps, ex = st.exf || (st.exf = { n: 0, mean: 0, v: 0, run: 0 });
+    const thr = Math.max(night ? 250e3 : 1e6, ex.mean + (night ? 3 : 6) * Math.sqrt(ex.v || 0));
+    const hot = ex.n >= AUTO.WARMUP && tx > thr && tx > 3 * Math.max(t.rx_bps, 1);
+    ex.run = hot ? ex.run + 1 : 0;
+    if (!hot) { ex.n += 1; const a = ex.n < 50 ? 1 / ex.n : AUTO.EMA_ALPHA, d = tx - ex.mean; ex.mean += a * d; ex.v = (1 - a) * ((ex.v || 0) + a * d * d); }
+    if (ex.run >= (night ? 2 : 4)) {
+      raise(device, { type: 'data_exfiltration', severity: night ? 'critical' : 'high', src_ip: null, blockable: false,
+        title: `Large upload${night ? ' at night' : ''}: ${(tx / 1e6).toFixed(1)} MB/s going out (normal about ${(ex.mean / 1e6).toFixed(2)} MB/s)${t.top_out ? ', mostly by ' + t.top_out : ''}`,
+        detail: { tx_bps: Math.round(tx), rx_bps: Math.round(t.rx_bps), baseline_tx_bps: Math.round(ex.mean), night, hour: hr, procs: t.top_out ? [t.top_out] : [] },
+        action: 'Check what is uploading. If this is not expected, isolate the device from the Devices page.' });
+    }
+  }
+  // ---- persistence: something new or changed in a place backdoors hide
+  if (t.persist.length) {
+    raise(device, { type: 'backdoor_persistence', severity: 'critical', src_ip: null, blockable: false,
+      title: `New startup / persistence entry on ${device.name}: ${t.persist[0].where}${t.persist.length > 1 ? ` (+${t.persist.length - 1} more)` : ''}`,
+      detail: { entries: t.persist }, action: 'If you did not add this yourself, treat the machine as compromised: isolate it and review the entry.' });
+  }
   // Industrial / OT protocols: any outside address touching these ports is suspicious by itself.
   const ot = new Map();
   for (const c of t.connections) if (OT_PORTS[c.lport] && !ignorable(c.ip)) (ot.get(c.ip) || ot.set(c.ip, new Set()).get(c.ip)).add(c.lport);
@@ -550,8 +591,46 @@ function topSource(t, pps) {
   return null;
 }
 
+// 24-hour memory of who touched which port, grouped by /24 (IPv4) or /48 (IPv6) network, to catch slow or spread-out scans.
+const SWARM = { WINDOW: 24 * 3600 * 1000, PORTS_MULTI: 8, PORTS_SLOW: 6, SLOW_SPAN: 20 * 60 * 1000, MAX_NETS: 2000 };
+const swarmMem = new Map(); // `${userId}|${prefix}` -> { ips: Map(ip -> Map(port -> lastTs)), first, raised }
+function subnetOf(ip) {
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(ip)) return ip.split('.').slice(0, 3).join('.') + '.0/24';
+  const h = ip.toLowerCase().split('::')[0].split(':').slice(0, 3);
+  return h.length === 3 ? h.join(':') + '::/48' : null;
+}
+function swarmFeed(userId, ip, ports, ts) {
+  const net = subnetOf(ip); if (!net) return;
+  const k = userId + '|' + net; let m = swarmMem.get(k);
+  if (!m) { if (swarmMem.size >= SWARM.MAX_NETS) return; m = { ips: new Map(), first: ts, raised: 0 }; swarmMem.set(k, m); }
+  let pm = m.ips.get(ip); if (!pm) { if (m.ips.size >= 64) return; pm = new Map(); m.ips.set(ip, pm); }
+  for (const p of ports) pm.set(p, ts);
+  m.last = ts;
+}
+function swarmSweep(device, ts) {
+  const pre = device.user_id + '|';
+  for (const [k, m] of swarmMem) {
+    if (!k.startsWith(pre)) continue;
+    const ports = new Map(); let top = null, topN = 0, first = Infinity;
+    for (const [ip, pm] of m.ips) {
+      for (const [p, at] of pm) { if (ts - at > SWARM.WINDOW) pm.delete(p); else { ports.set(p, at); first = Math.min(first, at); } }
+      if (!pm.size) m.ips.delete(ip); else if (pm.size > topN) { top = ip; topN = pm.size; }
+    }
+    if (!m.ips.size) { swarmMem.delete(k); continue; }
+    const multi = m.ips.size >= 2 && ports.size >= SWARM.PORTS_MULTI;
+    const slow = m.ips.size === 1 && ports.size >= SWARM.PORTS_SLOW && ts - first >= SWARM.SLOW_SPAN;
+    if ((multi || slow) && ports.size >= m.raised + 4) {
+      m.raised = ports.size;
+      const net = k.slice(pre.length);
+      raise(device, { type: 'swarm_recon', severity: 'high', src_ip: top, blockable: true,
+        title: multi ? `Distributed scan: ${m.ips.size} addresses in ${net} touched ${ports.size} different ports in the last 24 h` : `Slow scan: ${top} probed ${ports.size} different ports over ${Math.round((ts - first) / 60000)} min`,
+        detail: { subnet: net, ips: [...m.ips.keys()].slice(0, 20), ports: [...ports.keys()].sort((a, b) => a - b).slice(0, 40), window_h: 24 } });
+    }
+  }
+}
 function trackScan(st, ip, ports, ts) {
   if (!ports || !ports.length) return;
+  if (st.userId) swarmFeed(st.userId, ip, ports, ts);
   let m = st.scan.get(ip);
   if (!m) { m = new Map(); st.scan.set(ip, m); }
   for (const p of ports) m.set(p, ts);

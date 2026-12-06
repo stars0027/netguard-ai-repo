@@ -73,12 +73,17 @@ class Counters:
     def __init__(self):
         c = psutil.net_io_counters()
         self.last = (c.packets_recv + c.packets_sent, time.time())
+        self.bytes = (c.bytes_sent, c.bytes_recv)
+        self.tx_bps = self.rx_bps = 0.0  # bytes/second sent (upload) and received (download), kept apart to spot data theft
 
     def pps(self):
         c = psutil.net_io_counters()
         total, t = c.packets_recv + c.packets_sent, time.time()
         dt = max(t - self.last[1], 0.001)
         rate = max(0.0, (total - self.last[0]) / dt)
+        self.tx_bps = max(0.0, (c.bytes_sent - self.bytes[0]) / dt)
+        self.rx_bps = max(0.0, (c.bytes_recv - self.bytes[1]) / dt)
+        self.bytes = (c.bytes_sent, c.bytes_recv)
         self.last = (total, t)
         return rate
 
@@ -134,7 +139,32 @@ def pname(pid):
     return _PN[pid]
 
 
-def sockets(trusted, scans=None):
+# ---- ghost shell: programs that should never phone a stranger, even over ports 80/443
+GHOST_PROCS = {"powershell": "shell", "pwsh": "shell", "cmd": "shell", "wscript": "script", "cscript": "script", "mshta": "script", "certutil": "script",
+               "winword": "office", "excel": "office", "powerpnt": "office", "nc": "netcat", "ncat": "netcat", "netcat": "netcat", "socat": "netcat"}
+SHELLS = {"bash", "sh", "dash", "zsh"}
+SERVER_PARENTS = ("nginx", "apache2", "httpd", "w3wp", "php", "mysqld", "mariadbd", "postgres", "mongod", "redis-server", "tomcat", "catalina")
+
+
+def ghost_kind(name, parent):
+    """Returns "shell" / "script" / "office" / "netcat" / "webshell" or "" for a process that opened an outside connection."""
+    n = (name or "").lower()
+    n = n[:-4] if n.endswith(".exe") else n
+    par = (parent or "").lower()
+    par = par[:-4] if par.endswith(".exe") else par
+    if n in SHELLS and par.startswith(SERVER_PARENTS):
+        return "webshell"
+    return GHOST_PROCS.get(n, "")
+
+
+def parent_name(pid):
+    try:
+        return (psutil.Process(pid).parent().name() or "")[:40]
+    except Exception:
+        return ""
+
+
+def sockets(trusted, scans=None, ghosts=None, outp=None):
     """Returns (connections, listening, syn_recv_per_ip). Trusted peers and the user's own
     outbound web traffic (ESTABLISHED to remote port 80/443) are excluded, so streaming and
     downloads can never look like a flood or a scan."""
@@ -149,6 +179,14 @@ def sockets(trusted, scans=None):
                 ip = valid_ip(c.raddr.ip)
                 if not ip or ip in trusted or ipaddress.ip_address(ip).is_loopback:
                     continue
+                if c.status == "ESTABLISHED" and c.pid and ipaddress.ip_address(ip).is_global and c.laddr.port not in listen_ports:
+                    nm = pname(c.pid)
+                    if outp is not None and nm:
+                        outp[nm] += 1
+                    if ghosts is not None and nm:
+                        kind = ghost_kind(nm, parent_name(c.pid))
+                        if kind and len(ghosts) < 20:
+                            ghosts.append({"proc": nm, "parent": parent_name(c.pid), "kind": kind, "ip": ip, "port": c.raddr.port})
                 if c.raddr.port in (80, 443) and c.laddr.port not in listen_ports:
                     continue  # our own browser/app talking to a website or CDN (any state, incl. TIME_WAIT / CLOSE_WAIT)
                 if c.status == "SYN_RECV":
@@ -462,6 +500,16 @@ class Firewall:
             self.applied.discard(ip)
             log(f"unblocked {ip}")
 
+    def intact(self):
+        """False when our iptables chain was removed from INPUT behind our back (someone flushed the firewall)."""
+        if self.kind != "iptables" or not shutil.which("iptables"):
+            return True
+        return self._run("iptables", "-C", "INPUT", "-j", CHAIN).returncode == 0
+
+    def repair(self):
+        self._ipt_setup()
+        self.applied.clear()
+
     def cleanup(self, keep):
         if not self.enabled or keep:
             return
@@ -700,6 +748,75 @@ def cloak_host(ports, allow):
     return "on" if ports else "off"
 
 
+# ----------------------------------------------------------------------------- persistence watcher
+class PersistWatch:
+    """Remembers the places a backdoor would hide (cron, systemd, SSH keys; Windows Run keys and scheduled tasks) and reports anything new or changed."""
+
+    def __init__(self):
+        self.base = self.snapshot()
+
+    @staticmethod
+    def _file(path, out, key=None):
+        try:
+            with open(path, "rb") as fh:
+                out[key or path] = hashlib.sha256(fh.read(262144)).hexdigest()[:16]
+        except OSError:
+            pass
+
+    def snapshot(self):
+        out = {}
+        try:
+            if SYSTEM == "Linux":
+                self._file("/etc/crontab", out)
+                for d in ("/etc/cron.d", "/etc/systemd/system"):
+                    for root, dirs, files in os.walk(d):
+                        if root[len(d):].count(os.sep) > 1:
+                            dirs[:] = []
+                        for f in files:
+                            fp = os.path.join(root, f)
+                            if "netguard" not in fp.lower() and not os.path.islink(fp):
+                                self._file(fp, out)
+                import glob
+                for fp in ["/root/.ssh/authorized_keys"] + glob.glob("/home/*/.ssh/authorized_keys"):
+                    self._file(fp, out)
+            elif SYSTEM == "Windows":
+                import winreg
+                for hive, hn in ((winreg.HKEY_CURRENT_USER, "HKCU"), (winreg.HKEY_LOCAL_MACHINE, "HKLM")):
+                    for sub in ("Software\\Microsoft\\Windows\\CurrentVersion\\Run", "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce"):
+                        try:
+                            with winreg.OpenKey(hive, sub) as k:
+                                i = 0
+                                while True:
+                                    name, val, _ = winreg.EnumValue(k, i)
+                                    i += 1
+                                    if "netguard" not in (name + str(val)).lower():
+                                        out[f"{hn}\\{sub}\\{name}"] = hashlib.sha256(str(val).encode()).hexdigest()[:16]
+                        except OSError:
+                            pass
+                r = subprocess.run(["schtasks", "/query", "/fo", "csv", "/nh"], capture_output=True, text=True, timeout=20)
+                for line in r.stdout.splitlines():
+                    name = line.split('","')[0].strip('"')
+                    if name and "netguard" not in name.lower():
+                        out["task:" + name] = "1"
+        except Exception as e:
+            log(f"persistence scan problem: {e}")
+        return out
+
+    def changes(self):
+        now = self.snapshot()
+        out = [{"where": k[:200], "change": "new" if k not in self.base else "modified"} for k, v in now.items() if self.base.get(k) != v]
+        self.base = now  # report each change once
+        return out[:20]
+
+
+def post_event(server, key, ev, timeout=2):
+    """Fast one-off event (tamper alarms): tells the server in about a second instead of waiting for the 3-minute dead-man timer."""
+    try:
+        post(server, key, "/api/agent/event", ev, timeout=timeout)
+    except Exception:
+        pass
+
+
 # ----------------------------------------------------------------------------- server link
 def post(server, key, path, payload, timeout=6):
     req = urllib.request.Request(server + path, data=json.dumps(payload).encode(), method="POST",
@@ -778,6 +895,8 @@ def main():
     ap.add_argument("--once", action="store_true", help="send one sample, print the reply and exit")
     ap.add_argument("--allow-lan-block", dest="allow_lan_block", action="store_true", default=True, help="allow blocking rogue private LAN addresses (default ON). This host, gateways, DNS servers and the NetGuard server are always protected")
     ap.add_argument("--no-lan-block", dest="allow_lan_block", action="store_false", help="never block private LAN addresses (10/8, 172.16/12, 192.168/16)")
+    ap.add_argument("--no-tamper-alert", action="store_true", help="do not send a tamper alarm when the agent is stopped with SIGTERM (use for planned maintenance)")
+    ap.add_argument("--no-persist-watch", action="store_true", help="do not watch cron / systemd / SSH keys / Run keys / scheduled tasks for new backdoors")
     ap.add_argument("--no-decoys", action="store_true", help="do not open fake decoy ports or create decoy bait files")
     ap.add_argument("--decoy-ports", default=",".join(map(str, DECOY_PORTS)), help="fake service ports to open (default 2323,3390,5901)")
     ap.add_argument("--decoy-dir", action="append", default=[], help="folder to place bait files in (repeatable; default: user Documents folders)")
@@ -872,10 +991,19 @@ def main():
     det_pps, det_conn = Anomaly(a.anomaly_floor), Anomaly(a.anomaly_floor_conn)
 
     stop = threading.Event()
-    for s in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(s, lambda *_: stop.set())
+    def on_term(*_):
+        if not a.no_tamper_alert and not stop.is_set():  # last breath: tell the server now, before the process is gone
+            post_event(server, a.key, {"type": "tamper_attempt", "severity": "critical", "title": f"NetGuard agent on {hostname_} was killed (SIGTERM). If this was not planned, someone may be switching off protection.",
+                                       "detail": {"signal": "SIGTERM"}, "sensor": "agent-self"})
+        stop.set()
+    hostname_ = socket.gethostname()
+    signal.signal(signal.SIGINT, lambda *_: stop.set())
+    signal.signal(signal.SIGTERM, on_term)
 
     counters = Counters()
+    persist = None if a.no_persist_watch else PersistWatch()
+    persist_at = last_tamper = 0.0
+    persist_pending = []
     hostname, osname = socket.gethostname(), f"{SYSTEM} {platform.release()}"
     last, backoff = time.time(), 0
     log(f"reporting to {server} every {a.interval:g}s")
@@ -895,11 +1023,18 @@ def main():
                 log(f"port cloak: {len(cloak_ports)} port(s) closed, {len(cloak_until)} address(es) unlocked" if cloak_ports else "port cloak off")
         last = t
         try:
-            conns, listening, syn_recv = sockets(trusted, scans)
+            ghosts, outp = [], collections.Counter()
+            conns, listening, syn_recv = sockets(trusted, scans, ghosts, outp)
         except Exception as e:  # a transient OS socket error must never kill the agent
             log(f"warning: socket scan failed ({e}); retrying next interval")
             continue
         pps_now = counters.pps()
+        if fw.enabled and t - last_tamper > 60 and not fw.intact():  # the NETGUARD chain was removed: raise the alarm, then put it back
+            last_tamper = t
+            post_event(server, a.key, {"type": "tamper_attempt", "severity": "critical", "title": f"Firewall rules on {hostname_} were removed while NetGuard enforcement was on. Rules were restored.",
+                                       "detail": {"chain": CHAIN}, "sensor": "agent-self"})
+            fw.repair()
+            log("TAMPER: firewall chain was removed; restored")
         try:
             ot_hits = collections.defaultdict(set)
             for c in conns:  # outside addresses touching Modbus / S7 / DNP3 / OPC-UA ports
@@ -918,6 +1053,17 @@ def main():
                 "isolated": iso_state if fw.enabled else "unsupported",
                 "cloak_state": cloak_state if fw.enabled else "unsupported",
             }
+            payload["tx_bps"], payload["rx_bps"], payload["local_hour"] = round(counters.tx_bps), round(counters.rx_bps), time.localtime().tm_hour
+            if outp:
+                payload["top_out"] = outp.most_common(1)[0][0]
+            if ghosts:
+                payload["ghosts"] = ghosts
+            if persist and t - persist_at > 30:
+                persist_at = t
+                ch = persist.changes()
+                persist_pending.extend(ch)
+            if persist_pending:
+                payload["persist"] = persist_pending[:20]
             if decoy_ports:
                 payload["decoy_hits"] = decoy_ports.flush()
             if decoy_files:
@@ -932,6 +1078,7 @@ def main():
         try:
             reply = post(server, a.key, "/api/agent/telemetry", payload)
             backoff = 0
+            persist_pending.clear()
             last_ok = time.time()
             fw.sync(reply.get("blocks", []))
             if fw.enabled:

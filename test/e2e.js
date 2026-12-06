@@ -522,6 +522,45 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     ok((await call('GET', '/api/incidents/999999/evidence')).status === 404, 'v29: unknown incident gives 404'); }
   { const appjs = await fetch(base + '/app.js').then((r) => r.text()), mapjs = await fetch(base + '/map.js').then((r) => r.text()), css = await fetch(base + '/styles.css').then((r) => r.text());
     ok(mapjs.includes('NgGlobe') && appjs.includes('heartbeat()') && appjs.includes('meshPanel') && appjs.includes('Export signed evidence') && appjs.includes('Unlock for my IP') && css.includes('backdrop-filter'), 'v29: globe, heartbeat, mesh, replay, evidence and cloak controls are shipped'); }
+  // ---- v30: hunter-killer detectors
+  console.log('v30 hunter-killer');
+  { const mk = async (name) => { const d = (await call('POST', '/api/devices', { name })).data; return { id: d.device.id, t: (o) => call('POST', '/api/agent/telemetry', { hostname: name, os: 'Linux', enforce: false, interval: 2, own_ips: ['192.168.1.9'], agent_version: '2.3', ...o }, { key: d.api_key }), ev: (o) => call('POST', '/api/agent/event', o, { key: d.api_key }) }; };
+    const A = await mk('v30-host'), alerts = async () => (await call('GET', '/api/alerts')).data;
+    await A.t({ pps: 20, ghosts: [{ proc: 'powershell.exe', parent: 'winword.exe', kind: 'shell', ip: '203.0.113.50', port: 443 }, { proc: 'nc', parent: 'bash', kind: 'netcat', ip: '203.0.113.51', port: 4444 }, { proc: 'powershell.exe', parent: 'x', kind: 'shell', ip: '10.1.2.3', port: 443 }, { proc: 'chrome.exe', parent: 'explorer', kind: 'browser', ip: '203.0.113.52', port: 443 }] });
+    let al = await alerts();
+    const g1 = al.find((x) => x.type === 'ghost_shell' && x.src_ip === '203.0.113.50'), g2 = al.find((x) => x.type === 'ghost_shell' && x.src_ip === '203.0.113.51');
+    ok(g1 && g1.severity === 'high' && g2 && g2.severity === 'critical', 'v30: a shell or Office app calling out is flagged on port 443 (netcat = critical)');
+    ok(g1.detail.procs.includes('powershell.exe') && !al.some((x) => x.type === 'ghost_shell' && ['10.1.2.3', '203.0.113.52'].includes(x.src_ip)), 'v30: the program is named; browsers and private addresses are not flagged');
+    const inc = (await call('GET', '/api/incidents')).data.find((i) => i.src_ip === '203.0.113.50');
+    ok(inc && inc.kill_chain.stages[1].hit && inc.kill_chain.furthest === 1 && inc.kill_chain.stopped === false, 'v30: kill chain shows the attacker reached Exploit and is not stopped');
+    await call('POST', `/api/alerts/${g1.id}/block`, {});
+    ok((await call('GET', '/api/incidents')).data.find((i) => i.src_ip === '203.0.113.50').kill_chain.stopped === true, 'v30: after the block the chain says where it was stopped');
+    for (const [k, ip] of [[0, '203.0.114.61'], [1, '203.0.114.62'], [2, '203.0.114.63']]) await A.t({ pps: 20, sources: [{ ip, pkts: 1, syns: 0, ports: [1000 + k * 3, 1001 + k * 3, 1002 + k * 3] }] });
+    al = await alerts();
+    const sw = al.find((x) => x.type === 'swarm_recon' && x.detail.subnet === '203.0.114.0/24');
+    ok(sw && sw.severity === 'high' && sw.detail.ips.length === 3, 'v30: three addresses of one /24 touching 9 ports (3 each) raise swarm_recon');
+    ok(!al.some((x) => x.type === 'port_scan' && /198\.51\.100\.6[123]/.test(x.src_ip || '')), 'v30: ...even though no single address crossed the 30-second scan limit');
+    await A.t({ pps: 20, sources: [{ ip: '2001:db8:1:1::5', pkts: 1, syns: 0, ports: [21, 22, 23, 25] }] }); await A.t({ pps: 20, sources: [{ ip: '2001:db8:1:2::6', pkts: 1, syns: 0, ports: [80, 81, 110, 143, 3306] }] });
+    ok((await alerts()).some((x) => x.type === 'swarm_recon' && x.detail.subnet === '2001:db8:1::/48'), 'v30: IPv6 addresses are grouped by /48');
+    await A.t({ pps: 20, persist: [{ where: 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run\\Updater', change: 'new' }] });
+    const bp = (await alerts()).find((x) => x.type === 'backdoor_persistence');
+    ok(bp && bp.severity === 'critical' && bp.detail.entries[0].change === 'new', 'v30: a new startup entry raises a critical backdoor_persistence alert');
+    ok((await A.ev({ type: 'tamper_attempt', severity: 'critical', title: 'Agent killed (SIGTERM)' })).status === 200 && (await alerts()).some((x) => x.type === 'tamper_attempt' && x.severity === 'critical'), 'v30: a last-breath tamper event becomes an alert at once');
+    // data exfiltration: day = 4 samples over 1 MB/s; night = 2 samples over 250 KB/s
+    const D = await mk('v30-day'), N = await mk('v30-night');
+    for (let i = 0; i < 18; i++) { await D.t({ pps: 20, tx_bps: 20000, rx_bps: 90000, local_hour: 12 }); await N.t({ pps: 20, tx_bps: 20000, rx_bps: 90000, local_hour: 23 }); }
+    for (let i = 0; i < 3; i++) await D.t({ pps: 20, tx_bps: 5e6, rx_bps: 2000, local_hour: 12, top_out: 'rclone' });
+    ok(!(await alerts()).some((x) => x.type === 'data_exfiltration'), 'v30: a short upload burst by day does not alarm');
+    await D.t({ pps: 20, tx_bps: 5e6, rx_bps: 2000, local_hour: 12, top_out: 'rclone' });
+    let ex = (await alerts()).find((x) => x.type === 'data_exfiltration' && x.device_name === 'v30-day');
+    ok(ex && ex.severity === 'high' && ex.detail.procs[0] === 'rclone', 'v30: sustained asymmetric upload raises data_exfiltration and names the top process');
+    for (let i = 0; i < 2; i++) await N.t({ pps: 20, tx_bps: 600e3, rx_bps: 2000, local_hour: 23, top_out: 'scp' });
+    ex = (await alerts()).find((x) => x.type === 'data_exfiltration' && x.device_name === 'v30-night');
+    ok(ex && ex.severity === 'critical' && ex.detail.night === true, 'v30: the same kind of upload at 23:00 is caught sooner and rated critical');
+    for (let i = 0; i < 6; i++) await D.t({ pps: 20, tx_bps: 3e6, rx_bps: 3e6, local_hour: 12 });
+    ok((await call('GET', '/api/copilot?q=' + encodeURIComponent('what is ghost shell')).catch(() => ({ status: 0 }))).status !== 500, 'v30: copilot handles the new alert types'); }
+  { const tamil = (await call('POST', '/api/copilot', { question: 'what is a ghost shell?', lang: 'ta' })).data;
+    ok(/Ghost shell/.test(JSON.stringify(tamil)) && /[\u0B80-\u0BFF]/.test(JSON.stringify(tamil)), 'v30: Tamil copilot explains the new alert types'); }
   // ---- 4. OT ports, anomaly, dead-man
   await t2({ pps: 120, connections: [{ ip: '45.33.32.160', lport: 502, state: 'ESTABLISHED' }] });
   let alr = await call('GET', '/api/alerts'); if (!Array.isArray(alr.data)) console.log('ALERTS?', alr.status, JSON.stringify(alr.data)); let al = alr.data;

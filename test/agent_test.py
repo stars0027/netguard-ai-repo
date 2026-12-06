@@ -14,6 +14,21 @@ check(r == ["0.0.0.0-10.0.0.4", "10.0.0.6-203.0.113.8", "203.0.113.10-255.255.25
 check(a.complement_ranges([]) == ["0.0.0.0-255.255.255.255"], "port cloak: with nothing unlocked every address is blocked")
 check(a.cloak_host([22], ["203.0.113.9"]) in ("on", "unsupported") and a.cloak_host([], []) in ("off", "unsupported"), "port cloak: applying and clearing never crashes")
 
+check(a.ghost_kind("powershell.exe", "explorer.exe") == "shell" and a.ghost_kind("WINWORD.EXE", "") == "office" and a.ghost_kind("ncat", "") == "netcat", "ghost shell: shells, Office apps and netcat are recognised")
+check(a.ghost_kind("bash", "nginx") == "webshell" and a.ghost_kind("sh", "php-fpm8.2") == "webshell" and a.ghost_kind("bash", "sshd") == "", "ghost shell: bash/sh under a web or database server is a web shell, a normal login shell is not")
+check(a.ghost_kind("chrome.exe", "explorer.exe") == "" and a.ghost_kind("firefox", "") == "", "ghost shell: browsers are never flagged")
+class FakePW(a.PersistWatch):
+    snaps = [{"/etc/cron.d/a": "1"}, {"/etc/cron.d/a": "1"}, {"/etc/cron.d/a": "2", "/root/.ssh/authorized_keys": "9"}, {"/etc/cron.d/a": "2", "/root/.ssh/authorized_keys": "9"}]
+    def snapshot(self):
+        return self.snaps.pop(0)
+pw = FakePW()
+check(pw.changes() == [], "persistence: no change is reported when nothing changed")
+ch = pw.changes()
+check({(c["where"], c["change"]) for c in ch} == {("/etc/cron.d/a", "modified"), ("/root/.ssh/authorized_keys", "new")}, "persistence: new and modified entries are reported")
+check(pw.changes() == [], "persistence: each change is reported once")
+c = a.Counters(); c.pps()
+check(hasattr(c, "tx_bps") and hasattr(c, "rx_bps"), "exfiltration: upload and download rates are tracked separately")
+
 d = a.Anomaly(floor=300)
 for i in range(30):
     d.feed(100 + i % 5)

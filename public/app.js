@@ -157,7 +157,7 @@
   async function loadAlerts() { try { S.alerts = await api('GET', '/api/alerts?limit=200'); S.alertsState = 'ok'; } catch { S.alertsState = 'error'; } }
   async function loadDemo() { try { [S.demoAlerts, S.demoLogs] = await Promise.all([api('GET', '/api/alerts?demo=1&limit=30'), api('GET', '/api/logs?demo=1&limit=40')]); } catch { /* demo panel just stays empty */ } }
   async function loadInsights() { try { S.ins = await api('GET', '/api/insights'); if (current.insights) current.insights(); } catch { /* ignore */ } }
-  const TYPE_LABEL = { decoy_port: 'Decoy trap touched', decoy_file: 'Ransomware tripwire', flood: 'Traffic flood', port_scan: 'Port scan', brute_force: 'Brute force', conn_flood: 'Connection flood', syn_flood: 'SYN flood', exposed_port: 'Exposed service', exposed_service: 'Exposed service', physical_anomaly: 'Physical event', traffic_drop: 'Traffic drop', device_offline: 'Device offline', canary: 'Canary trap', ot_probe: 'Industrial PLC probe', anomaly: 'Statistical anomaly', heartbeat_lost: 'Agent heartbeat lost' };
+  const TYPE_LABEL = { ghost_shell: 'Ghost shell', swarm_recon: 'Distributed slow scan', data_exfiltration: 'Data exfiltration', backdoor_persistence: 'Backdoor persistence', tamper_attempt: 'Tamper attempt', decoy_port: 'Decoy trap touched', decoy_file: 'Ransomware tripwire', flood: 'Traffic flood', port_scan: 'Port scan', brute_force: 'Brute force', conn_flood: 'Connection flood', syn_flood: 'SYN flood', exposed_port: 'Exposed service', exposed_service: 'Exposed service', physical_anomaly: 'Physical event', traffic_drop: 'Traffic drop', device_offline: 'Device offline', canary: 'Canary trap', ot_probe: 'Industrial PLC probe', anomaly: 'Statistical anomaly', heartbeat_lost: 'Agent heartbeat lost' };
   const typeLabel = (t) => TYPE_LABEL[t] || String(t).replace(/_/g, ' ');
   // sound + browser notification when something serious happens (opt-in, remembered per browser)
   const soundOn = () => { try { return localStorage.getItem('ng_sound') === '1'; } catch { return false; } };
@@ -444,6 +444,17 @@
     return el('section', { class: 'panel pad' }, el('div', { class: 'head' }, el('h2', {}, 'Live topology mesh'),
       el('span', { class: 'meta legend' }, el('i', { class: 'sw', style: 'background:#FFF21A' }), 'nominal', el('i', { class: 'sw', style: 'background:#ff5557' }), 'under attack', el('i', { class: 'sw', style: 'background:#78c8ff' }), 'isolated')), cv);
   }
+  function killBar(kc) {
+    if (!kc) return el('span');
+    const nodes = kc.stages.map((s, k) => el('div', { class: 'kc' + (s.hit ? ' hit' : '') + (kc.stopped && k === kc.furthest ? ' stop' : '') + (!kc.stopped && k === kc.furthest ? ' live' : ''), title: s.hit ? `${s.count} alert${s.count === 1 ? '' : 's'}` : 'Not reached' },
+      el('b', {}, String(k + 1)), el('span', {}, s.label), kc.stopped && k === kc.furthest ? el('em', {}, 'STOPPED HERE') : !kc.stopped && k === kc.furthest ? el('em', {}, 'ACTIVE') : null));
+    return el('div', {}, el('div', { class: 'kchain' }, nodes), el('p', { class: 'muted small' }, kc.furthest < 0 ? 'No stage recognised yet.' : kc.stopped ? `The attacker was stopped at stage ${kc.furthest + 1}: ${kc.stages[kc.furthest].label}.` : `The attack reached stage ${kc.furthest + 1}: ${kc.stages[kc.furthest].label}, and has not been blocked yet.`));
+  }
+  const defcon = () => {
+    const inc = S.incs || [], crit = inc.filter((i) => i.severity === 'critical').length, iso = (S.devices || []).some((d) => d.iso_state === 'on' || d.isolated);
+    return iso || crit >= 2 ? 1 : crit ? 2 : inc.some((i) => i.severity === 'high') ? 3 : inc.length ? 4 : 5;
+  };
+  const DEF_TXT = { 5: 'Nominal', 4: 'Watchful', 3: 'Elevated', 2: 'Severe', 1: 'Critical' };
   const download = (name, text) => { const a = el('a', { href: URL.createObjectURL(new Blob([text], { type: 'application/json' })), download: name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); };
   const STEPS = [['probe', 'First probe'], ['trigger', 'Trap / anomaly triggered'], ['attribution', 'Program identified'], ['block', 'Firewall block']];
   async function openIncident(i) {
@@ -472,6 +483,7 @@
         el('p', { class: 'muted small' }, i.why),
         el('div', { class: 'frow' }, el('span', { class: 'k' }, 'Source'), el('span', { class: 'v' }, [ev.source_ip, ev.geo_ip && [ev.geo_ip.city, ev.geo_ip.country].filter(Boolean).join(', ')].filter(Boolean).join(' · ') || '—')),
         el('div', { class: 'frow' }, el('span', { class: 'k' }, 'Program'), el('span', { class: 'v' }, ev.process_names.join(', ') || '—')),
+        el('p', { class: 'geosec' }, 'Kill chain'), killBar(i.kill_chain || ev.kill_chain),
         el('p', { class: 'geosec' }, 'Time-travel replay'), el('div', { class: 'rchips' }, chips), bar,
         el('div', { class: 'inline', style: 'margin:8px 0' }, playBtn, slider, pos), log,
         el('p', { class: 'geosec' }, 'Tamper-proof evidence'),
@@ -885,7 +897,7 @@
       el('section', { class: 'panel pad' }, el('div', { class: 'head' }, el('h2', {}, 'Top attackers'), el('span', { class: 'meta' }, '7 days')), atkBox));
     // ---- calm mode: one line that says whether anything needs you; incidents group related alerts per attacker
     const calm = el('section', { class: 'panel pad', id: 'calm' }), incList = el('div', { style: 'display:grid;gap:10px;margin-top:12px' });
-    let calmOpen = false, calmAt = 0; const hb = heartbeat(), hbRow = el('div', { class: 'ecgrow' }, hb.cv, hb.bpm);
+    let calmOpen = false, calmAt = 0; const hb = heartbeat(), defEl = el('span', { class: 'defcon', role: 'status' }, ''), hbRow = el('div', { class: 'ecgrow' }, hb.cv, hb.bpm, defEl);
     const sandbox = () => !!(S.me && S.me.sandbox);
     function incCard(i) {
       const acts = [];
@@ -903,7 +915,7 @@
     }
     async function paintCalm() {
       let inc; try { inc = await api('GET', '/api/incidents'); } catch { return; }
-      calmAt = Date.now(); S.incs = inc;
+      calmAt = Date.now(); S.incs = inc; { const lv = defcon(); defEl.textContent = `DEFCON ${lv} · ${DEF_TXT[lv]}`; defEl.dataset.lv = String(lv); }
       const n = inc.length, hot = inc.some((i) => i.severity === 'critical' || i.severity === 'high');
       calm.style.borderLeft = '6px solid ' + (n ? (hot ? 'var(--crit)' : 'var(--warn)') : 'var(--ok)');
       incList.replaceChildren(...inc.map(incCard));

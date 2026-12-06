@@ -623,7 +623,7 @@ route('GET', '/api/alerts.csv', 'user', async (req, res, ctx) => {
 });
 
 // ------------------------------------------------------------------ IP inspector, threat hunt, copilot
-const LABEL = { flood: 'traffic flood', port_scan: 'port scan', brute_force: 'brute-force login', conn_flood: 'connection flood', exposed_port: 'exposed service', exposed_service: 'exposed service', physical_anomaly: 'physical event', traffic_drop: 'traffic drop', device_offline: 'device offline', canary: 'canary trap', ot_probe: 'industrial PLC probe', anomaly: 'statistical anomaly', heartbeat_lost: 'agent heartbeat lost', syn_flood: 'SYN flood' };
+const LABEL = { ghost_shell: 'ghost shell', swarm_recon: 'distributed slow scan', data_exfiltration: 'data exfiltration', backdoor_persistence: 'backdoor persistence', tamper_attempt: 'tamper attempt', flood: 'traffic flood', port_scan: 'port scan', brute_force: 'brute-force login', conn_flood: 'connection flood', exposed_port: 'exposed service', exposed_service: 'exposed service', physical_anomaly: 'physical event', traffic_drop: 'traffic drop', device_offline: 'device offline', canary: 'canary trap', ot_probe: 'industrial PLC probe', anomaly: 'statistical anomaly', heartbeat_lost: 'agent heartbeat lost', syn_flood: 'SYN flood' };
 const lab = (t) => LABEL[t] || String(t).replace(/_/g, ' ');
 const ago = (ts) => { const m = Math.round((now() - ts) / 60000); return m < 1 ? 'just now' : m < 90 ? m + ' min ago' : m < 2880 ? Math.round(m / 60) + ' h ago' : Math.round(m / 1440) + ' days ago'; };
 function ipReport(u, ip) {
@@ -678,7 +678,7 @@ route('GET', '/api/hunt', 'user', async (req, res, ctx) => {
 
 // Bilingual (English + Tamil) rule-based security assistant. It answers only from this user's own data
 // (no outside AI service). It can also propose actions (block, trust, lockdown) that the user confirms with one click.
-const TA_TYPE = { flood: 'போக்குவரத்து வெள்ளம்', port_scan: 'போர்ட் ஸ்கேன்', brute_force: 'கடவுச்சொல் ஊகித்தல் (brute force)', conn_flood: 'இணைப்பு வெள்ளம்', exposed_port: 'திறந்த சேவை', exposed_service: 'திறந்த சேவை', physical_anomaly: 'உடல் சார்ந்த நிகழ்வு', traffic_drop: 'போக்குவரத்து வீழ்ச்சி', device_offline: 'சாதனம் ஆஃப்லைன்', canary: 'கேனரி பொறி' };
+const TA_TYPE = { ghost_shell: 'மறைமுக ஷெல் (தொலைவிலிருந்து கட்டுப்பாடு)', swarm_recon: 'பரவலான மெதுவான ஸ்கேன்', data_exfiltration: 'தரவு வெளியேற்றம் (திருட்டு)', backdoor_persistence: 'பின்கதவு / தொடக்க உள்ளீடு', tamper_attempt: 'பாதுகாப்பில் குறுக்கீடு', flood: 'போக்குவரத்து வெள்ளம்', port_scan: 'போர்ட் ஸ்கேன்', brute_force: 'கடவுச்சொல் ஊகித்தல் (brute force)', conn_flood: 'இணைப்பு வெள்ளம்', exposed_port: 'திறந்த சேவை', exposed_service: 'திறந்த சேவை', physical_anomaly: 'உடல் சார்ந்த நிகழ்வு', traffic_drop: 'போக்குவரத்து வீழ்ச்சி', device_offline: 'சாதனம் ஆஃப்லைன்', canary: 'கேனரி பொறி' };
 const TA_FIX = {
   'Review and resolve them on the Alerts page': 'Alerts பக்கத்தில் அவற்றைப் பார்த்து தீர்க்கவும்',
   'Acknowledge or resolve them on the Alerts page': 'Alerts பக்கத்தில் அவற்றை ஏற்கவும் அல்லது தீர்க்கவும்',
@@ -689,6 +689,11 @@ const TA_FIX = {
   'Add a Slack or Discord webhook in Settings': 'Settings-இல் Slack அல்லது Discord webhook-ஐச் சேர்க்கவும்',
 };
 const EXPLAIN = {
+  ghost_shell: { en: 'A ghost shell is a hidden remote-control link. A program like PowerShell, cmd, a script tool or Word opens a connection to a stranger, even over normal web ports. NetGuard watches which program owns each connection and alerts at once.', ta: 'Ghost shell என்பது மறைமுக தொலைக் கட்டுப்பாடு. PowerShell, cmd, script கருவி அல்லது Word போன்ற நிரல் சாதாரண வலை போர்ட்கள் வழியாகவும் அந்நிய IP-க்கு இணைப்பைத் திறக்கும். எந்த நிரல் இணைப்பைத் திறந்தது என்று NetGuard பார்த்து உடனே எச்சரிக்கும்.' },
+  swarm_recon: { en: 'A swarm or slow scan spreads its probes over many addresses of one network, or over many hours, so no single moment looks suspicious. NetGuard remembers 24 hours of probes per network block and puts them together.', ta: 'Swarm அல்லது மெதுவான ஸ்கேன் தன் சோதனைகளை ஒரே நெட்வொர்க்கின் பல IP-களிலும் பல மணி நேரத்திலும் பரப்பும். NetGuard ஒவ்வொரு நெட்வொர்க்கிற்கும் 24 மணி நேர சோதனைகளை நினைவில் வைத்து இணைத்துப் பார்க்கும்.' },
+  data_exfiltration: { en: 'Data exfiltration is data leaving your network. NetGuard compares how much this device uploads with its normal level, and is stricter at night (default 22:00 to 06:00).', ta: 'Data exfiltration என்பது தரவு உங்கள் நெட்வொர்க்கிலிருந்து வெளியேறுவது. இந்தச் சாதனம் வழக்கத்தை விட அதிகமாக upload செய்தால் NetGuard எச்சரிக்கும்; இரவில் (இயல்பாக 22:00 முதல் 06:00) கூடுதல் கண்டிப்பு.' },
+  backdoor_persistence: { en: 'A persistence backdoor is a startup entry (scheduled job, startup key, SSH key) that lets an attacker return after a restart. NetGuard remembers these places and alerts on anything new.', ta: 'Persistence backdoor என்பது மறுதொடக்கத்திற்குப் பின்னும் தாக்குபவர் திரும்ப வர உதவும் தொடக்க உள்ளீடு (scheduled job, startup key, SSH key). புதிதாக ஏதாவது வந்தால் NetGuard எச்சரிக்கும்.' },
+  tamper_attempt: { en: 'A tamper attempt means someone stopped the NetGuard agent or removed its firewall rules. The agent sends a last alarm before it stops.', ta: 'Tamper முயற்சி என்றால் யாரோ NetGuard agent-ஐ நிறுத்தினர் அல்லது அதன் firewall விதிகளை நீக்கினர். நிற்பதற்கு முன் agent கடைசி எச்சரிக்கையை அனுப்பும்.' },
   port_scan: { en: 'A port scan is one address knocking on many doors (ports) on your machine to find a weak one. It usually happens right before an attack. NetGuard spots it and blocks that address.', ta: 'போர்ட் ஸ்கேன் என்பது ஒரே IP உங்கள் கணினியின் பல போர்ட்களைச் சோதித்து பலவீனமான கதவைத் தேடுவது. இது பொதுவாக தாக்குதலுக்கு முன் நடக்கும். NetGuard இதைக் கண்டுபிடித்து அந்த IP-ஐத் தடுக்கும்.' },
   brute_force: { en: 'Brute force means guessing a password again and again until it works. If one address fails to log in many times within a minute, NetGuard blocks it. Use long passwords to stay safe.', ta: 'Brute force என்பது கடவுச்சொல்லை மீண்டும் மீண்டும் ஊகித்து உள்நுழைய முயல்வது. ஒரே IP ஒரு நிமிடத்தில் பலமுறை தோற்றால் NetGuard அதைத் தடுக்கும். நீண்ட கடவுச்சொற்களைப் பயன்படுத்துங்கள்.' },
   flood: { en: 'A flood sends a huge number of packets at once to overload a server. NetGuard learns what normal traffic looks like for each device, and blocks the address that goes far above it.', ta: 'Flood என்பது ஒரே நேரத்தில் ஏராளமான பாக்கெட்டுகளை அனுப்பி சர்வரை முடக்க முயல்வது. NetGuard ஒவ்வொரு சாதனத்தின் சாதாரண போக்குவரத்தைக் கற்றுக்கொண்டு, அதை மீறும் IP-ஐத் தடுக்கும்.' },
@@ -740,9 +745,9 @@ function copilotAnswer(u, rawQ, lang) {
     if (!r.blocked && !r.allowlisted && !r.protected) actions.push({ kind: 'block', ip: r.ip, label: L('Block ' + r.ip, r.ip + '-ஐத் தடு') });
     links.push({ label: L('Open in IP Inspector', 'IP Inspector-இல் திற'), href: '#/tools?ip=' + r.ip });
   }
-  else if (has(/what is|what are|what does|explain|meaning|என்றால்|விளக்க|அர்த்தம்/) && has(/port|scan|போர்ட்|ஸ்கேன்|brute|password|கடவுச்சொல்|flood|ddos|வெள்ளம்|canary|trap|கேனரி|பொறி|expos|telnet|rdp|score|மதிப்பெண்|lockdown/)) {
+  else if (has(/what is|what are|what does|explain|meaning|என்றால்|விளக்க|அர்த்தம்/) && has(/ghost|swarm|exfil|backdoor|persistence|tamper|மறைமுக|பின்கதவு|port|scan|போர்ட்|ஸ்கேன்|brute|password|கடவுச்சொல்|flood|ddos|வெள்ளம்|canary|trap|கேனரி|பொறி|expos|telnet|rdp|score|மதிப்பெண்|lockdown/)) {
     kind = 'explain';
-    const key = has(/port|scan|போர்ட்|ஸ்கேன்/) ? 'port_scan' : has(/brute|password|கடவுச்சொல்/) ? 'brute_force' : has(/flood|ddos|வெள்ளம்/) ? 'flood' : has(/canary|trap|கேனரி|பொறி/) ? 'canary' : has(/score|மதிப்பெண்/) ? 'score' : has(/lockdown/) ? 'lockdown' : 'exposed';
+    const key = has(/ghost|மறைமுக/) ? 'ghost_shell' : has(/swarm|slow scan|distributed|பரவலான/) ? 'swarm_recon' : has(/exfil|data theft|upload|தரவு/) ? 'data_exfiltration' : has(/backdoor|persistence|பின்கதவு/) ? 'backdoor_persistence' : has(/tamper|குறுக்கீடு/) ? 'tamper_attempt' : has(/port|scan|போர்ட்|ஸ்கேன்/) ? 'port_scan' : has(/brute|password|கடவுச்சொல்/) ? 'brute_force' : has(/flood|ddos|வெள்ளம்/) ? 'flood' : has(/canary|trap|கேனரி|பொறி/) ? 'canary' : has(/score|மதிப்பெண்/) ? 'score' : has(/lockdown/) ? 'lockdown' : 'exposed';
     ans = EXPLAIN[key][ta ? 'ta' : 'en'];
   }
   else if (has(/how (do|to|can)|எப்படி|epdi|eppadi/) && has(/device|add|install|agent|சாதன|சேர்/)) {
@@ -991,6 +996,18 @@ route('POST', '/api/agent/event', 'agent', async (req, res, ctx) => {
   send(res, 200, engine.ingestEvent(ctx.device, ctx.body));
 });
 
+
+// ---- v30 kill chain: where in the attack the incident got to, and whether it was stopped
+const KC_STAGES = [['recon', 'Recon'], ['exploit', 'Exploit'], ['persist', 'Persistence'], ['lateral', 'Lateral move'], ['exfil', 'Exfiltration']];
+const KC_MAP = { port_scan: 0, swarm_recon: 0, exposed_service: 0, exposed_port: 0, ghost_shell: 1, brute_force: 1, ot_probe: 1, backdoor_persistence: 2, tamper_attempt: 2, canary: 3, decoy_port: 3, decoy_file: 3, data_exfiltration: 4 };
+function killChain(types, stopped) {
+  const hits = KC_STAGES.map(() => 0);
+  for (const t of types) if (KC_MAP[t] !== undefined) hits[KC_MAP[t]] += 1;
+  const furthest = hits.reduce((m, n, i) => (n ? i : m), -1);
+  return { stages: KC_STAGES.map(([key, label], i) => ({ key, label, hit: hits[i] > 0, count: hits[i] })), furthest, stopped: !!stopped && furthest >= 0 };
+}
+const stoppedFor = (userId, ip, deviceId) => !!((ip && db.prepare('SELECT 1 FROM blocks WHERE user_id=? AND ip=? AND active=1').get(userId, ip)) || (deviceId && db.prepare('SELECT 1 FROM devices WHERE id=? AND isolated=1').get(deviceId)));
+
 // ------------------------------------------------------------------ incidents, host isolation, Telegram
 route('GET', '/api/incidents', 'user', async (req, res, ctx) => {
   const status = ctx.query.get('status') === 'resolved' ? 'resolved' : 'open';
@@ -1003,7 +1020,7 @@ route('GET', '/api/incidents', 'user', async (req, res, ctx) => {
     const first = als[0];
     let procs = []; for (const x of als) { try { procs = procs.concat((JSON.parse(x.detail || '{}').procs) || []); } catch { /* ignore */ } }
     return { id: i.id, title: i.title, severity: i.severity, status: i.status, src_ip: i.src_ip, device_id: i.device_id, device_name: i.device_name, alerts: i.alerts, types: JSON.parse(i.types || '[]'),
-      created: i.created, updated: i.updated, why: first ? engine.plainReason(first.type) : '', procs: [...new Set(procs)].slice(0, 5), first_alert_id: first ? first.id : null,
+      kill_chain: killChain(als.map((x) => x.type), stoppedFor(ctx.user.id, i.src_ip, i.device_id)), created: i.created, updated: i.updated, why: first ? engine.plainReason(first.type) : '', procs: [...new Set(procs)].slice(0, 5), first_alert_id: first ? first.id : null,
       items: als.map((x) => ({ id: x.id, type: x.type, severity: x.severity, title: x.title, count: x.count, status: x.status, created: x.created })) };
   }));
 });
@@ -1094,7 +1111,7 @@ function buildEvidence(user, incId) {
     format: 'netguard-evidence/1',
     incident: { id: inc.id, title: inc.title, severity: inc.severity, status: inc.status, device: inc.device_name, first_seen: inc.created, last_seen: inc.updated, alert_count: als.length },
     source_ip: inc.src_ip || null, process_names: [...procs], geo_ip: geo,
-    firewall_actions: actions, timeline,
+    firewall_actions: actions, timeline, kill_chain: killChain(als.map((a) => a.type), stoppedFor(user.id, inc.src_ip, inc.device_id)),
   };
 }
 route('GET', '/api/incidents/:id/evidence', 'user', async (req, res, ctx) => {
