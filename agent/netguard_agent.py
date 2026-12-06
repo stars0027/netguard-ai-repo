@@ -643,6 +643,63 @@ def isolate_host(on, allow):
     return "on" if on else "off"
 
 
+# ----------------------------------------------------------------------------- port cloaking
+CLOAK_CHAIN = "NETGUARD_CLOAK"
+
+
+def complement_ranges(allowed):
+    """IPv4 ranges covering everything EXCEPT the allowed addresses (Windows block rules beat allow rules, so we block the rest)."""
+    import ipaddress
+    pts = sorted({int(ipaddress.IPv4Address(x)) for x in allowed if valid_ip(x) and ":" not in x})
+    out, start = [], 0
+    for p in pts:
+        if p > start:
+            out.append((start, p - 1))
+        start = p + 1
+    if start <= 0xFFFFFFFF:
+        out.append((start, 0xFFFFFFFF))
+    return [f"{ipaddress.IPv4Address(a)}-{ipaddress.IPv4Address(b)}" for a, b in out]
+
+
+def cloak_host(ports, allow):
+    """Close `ports` to everybody except the unlocked addresses in `allow`. Returns "on", "off" or "unsupported"."""
+    run = lambda *c: subprocess.run(c, capture_output=True, text=True, timeout=15)
+    ports = sorted({int(p) for p in ports if str(p).isdigit() and 0 < int(p) < 65536})[:20]
+    allow = sorted({x for x in allow if valid_ip(x)})
+    try:
+        if SYSTEM == "Linux" and shutil.which("iptables"):
+            for b in ("iptables", "ip6tables"):
+                if not shutil.which(b):
+                    continue
+                while run(b, "-D", "INPUT", "-j", CLOAK_CHAIN).returncode == 0:
+                    pass
+                run(b, "-F", CLOAK_CHAIN)
+                run(b, "-X", CLOAK_CHAIN)
+                if not ports:
+                    continue
+                fam = [ip for ip in allow if (":" in ip) == (b == "ip6tables")]
+                run(b, "-N", CLOAK_CHAIN)
+                run(b, "-A", CLOAK_CHAIN, "-i", "lo", "-j", "RETURN")
+                for port in ports:
+                    for ip in fam:
+                        run(b, "-A", CLOAK_CHAIN, "-p", "tcp", "--dport", str(port), "-s", ip, "-j", "RETURN")
+                    run(b, "-A", CLOAK_CHAIN, "-p", "tcp", "--dport", str(port), "-j", "DROP")
+                run(b, "-I", "INPUT", "1", "-j", CLOAK_CHAIN)
+        elif SYSTEM == "Windows":
+            run("netsh", "advfirewall", "firewall", "delete", "rule", "name=NetGuard Cloak")
+            if ports:
+                rng = complement_ranges(allow)
+                for i in range(0, len(rng), 40):
+                    run("netsh", "advfirewall", "firewall", "add", "rule", "name=NetGuard Cloak", "dir=in", "action=block", "protocol=TCP",
+                        "localport=" + ",".join(map(str, ports)), "remoteip=" + ",".join(rng[i:i + 40]))
+        else:
+            return "unsupported"
+    except Exception as e:
+        log(f"cloak change failed: {e}")
+        return "unsupported"
+    return "on" if ports else "off"
+
+
 # ----------------------------------------------------------------------------- server link
 def post(server, key, path, payload, timeout=6):
     req = urllib.request.Request(server + path, data=json.dumps(payload).encode(), method="POST",
@@ -795,6 +852,9 @@ def main():
     iso_state, last_ok = "off", time.time()
     if os.path.exists(ISO_FLAG) and fw.enabled:
         iso_state = isolate_host(False, set())  # a leftover isolation from a crash: release it, the server will re-apply if still wanted
+    cloak_state, cloak_ports, cloak_until, cloak_applied = "off", [], {}, None
+    if fw.enabled and SYSTEM in ("Linux", "Windows"):
+        cloak_host([], [])  # clear a leftover cloak from a crash; the server re-sends the list on the first reply
     server_ips = set()
 
     def resolve_server():
@@ -824,6 +884,15 @@ def main():
         stop.wait(a.interval)
         t = time.time()
         dt = max(t - last, 0.001)
+        if fw.enabled:  # cloak: reconcile every cycle, so a 10-minute unlock closes on time even if the server cannot be reached
+            now_m = time.monotonic()
+            for ip in [k for k, v in cloak_until.items() if v <= now_m]:
+                del cloak_until[ip]
+            want = (tuple(sorted(cloak_ports)), tuple(sorted(cloak_until)))
+            if want != cloak_applied:
+                cloak_state = cloak_host(cloak_ports, cloak_until.keys())
+                cloak_applied = want
+                log(f"port cloak: {len(cloak_ports)} port(s) closed, {len(cloak_until)} address(es) unlocked" if cloak_ports else "port cloak off")
         last = t
         try:
             conns, listening, syn_recv = sockets(trusted, scans)
@@ -847,6 +916,7 @@ def main():
                 "syn_recv": syn_recv, "scans": scans.report(t, a.scan_ports),
                 "ot_hits": {ip: sorted(ps) for ip, ps in ot_hits.items()},
                 "isolated": iso_state if fw.enabled else "unsupported",
+                "cloak_state": cloak_state if fw.enabled else "unsupported",
             }
             if decoy_ports:
                 payload["decoy_hits"] = decoy_ports.flush()
@@ -864,6 +934,16 @@ def main():
             backoff = 0
             last_ok = time.time()
             fw.sync(reply.get("blocks", []))
+            if fw.enabled:
+                cl = reply.get("cloak") or {}
+                cl_ports = [p for p in cl.get("ports", []) if isinstance(p, int)]
+                now_m = time.monotonic()
+                for u in cl.get("allow", []):
+                    if valid_ip(u.get("ip")):
+                        cloak_until[u["ip"]] = now_m + float(u.get("secs", 0))
+                for ip in [k for k, v in cloak_until.items() if v <= now_m]:
+                    del cloak_until[ip]
+                cloak_ports = cl_ports
             want_iso = bool(reply.get("isolate")) and fw.enabled
             if want_iso:
                 server_ips = resolve_server() or server_ips
@@ -891,6 +971,8 @@ def main():
                 iso_state = isolate_host(False, set())
                 log("server unreachable for 30 min: isolation released so the machine is not locked out")
 
+    if fw.enabled and cloak_applied and cloak_applied[0] and not a.keep_rules:
+        cloak_host([], [])
     if iso_state == "on":
         isolate_host(False, set())  # a stopped agent can no longer be told to release the isolation
     fw.cleanup(a.keep_rules)

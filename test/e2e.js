@@ -478,6 +478,50 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   { const mf = await fetch(base + '/manifest.webmanifest').then((r) => r.json()).catch(() => ({}));
     ok(mf.display === 'standalone' && (mf.icons || []).length >= 2, 'v28: the site has an app manifest');
     ok((await fetch(base + '/sw.js')).status === 200 && (await fetch(base + '/icon-192.png')).status === 200, 'v28: service worker and icons are served'); }
+  // ---- v29: port cloaking + signed evidence + new front-end pieces
+  console.log('v29 command center');
+  { const id = dw25.device.id;
+    ok((await call('PUT', `/api/devices/${id}/cloak`, { ports: [22, 3389, 22] })).data.ports.join() === '22,3389', 'v29: ports can be cloaked (duplicates removed)');
+    ok((await call('PUT', `/api/devices/${id}/cloak`, { ports: [0] })).status === 400 && (await call('PUT', `/api/devices/${id}/cloak`, { ports: ['x'] })).status === 400, 'v29: bad port numbers are refused');
+    let r = (await tw25({ pps: 30, cloak_state: 'on' })).data;
+    ok(r.cloak && r.cloak.ports.join() === '22,3389' && r.cloak.allow.length === 0, 'v29: the agent is told which ports to cloak (nobody unlocked yet)');
+    ok((await call('GET', '/api/devices')).data.find((d) => d.id === id).cloak_state === 'on', 'v29: the dashboard shows the cloak is active once the agent confirms');
+    const un = (await call('POST', `/api/devices/${id}/cloak/unlock`, {})).data;
+    ok(un.ok && un.ip && un.until - Date.now() > 590000 && un.until - Date.now() <= 600000, 'v29: unlock lasts 10 minutes for the owner\'s current IP');
+    r = (await tw25({ pps: 30 })).data;
+    ok(r.cloak.allow.length === 1 && r.cloak.allow[0].ip === un.ip && r.cloak.allow[0].secs > 590, 'v29: the agent gets the unlocked IP with the seconds left');
+    require('../server/db.js').db.prepare('UPDATE cloak_unlocks SET until=? WHERE device_id=?').run(Date.now() - 1000, id);
+    ok((await tw25({ pps: 30 })).data.cloak.allow.length === 0, 'v29: an expired unlock is dropped, so the ports close again');
+    await call('POST', `/api/devices/${id}/cloak/unlock`, {});
+    ok((await call('DELETE', `/api/devices/${id}/cloak/unlock`)).status === 200 && (await tw25({ pps: 30 })).data.cloak.allow.length === 0, 'v29: Lock now closes it at once');
+    const vd = (await call('POST', '/api/devices', { name: 'Demo-ish' })).data.device;
+    require('../server/db.js').db.prepare('UPDATE devices SET virtual=1 WHERE id=?').run(vd.id);
+    ok((await call('PUT', `/api/devices/${vd.id}/cloak`, { ports: [22] })).status === 409, 'v29: demo devices cannot be cloaked');
+    require('../server/db.js').db.prepare('DELETE FROM devices WHERE id=?').run(vd.id);
+    await call('PUT', `/api/devices/${id}/cloak`, { ports: [] }); }
+  { const IP = '198.51.100.171';
+    await tw25({ pps: 30, connections: [{ ip: IP, lport: 22, state: 'SYN_RECV', proc: 'sshd' }], scans: { [IP]: [21, 22, 23, 25, 80] } });
+    await tw25({ pps: 30, decoy_hits: [{ ip: IP, port: 2323 }] });
+    const inc = (await call('GET', '/api/incidents')).data.find((i) => i.src_ip === IP);
+    await call('POST', `/api/alerts/${inc.first_alert_id}/block`, {});
+    const pack = (await call('GET', `/api/incidents/${inc.id}/evidence`)).data;
+    const e = pack.evidence;
+    ok(pack.integrity && /^[0-9a-f]{64}$/.test(pack.integrity.sha256) && /^[0-9a-f]{64}$/.test(pack.integrity.signature), 'v29: evidence pack carries a SHA-256 hash and a server signature');
+    ok(e.source_ip === IP && e.process_names.includes('sshd') && e.firewall_actions.some((a) => a.ip === IP) && e.timeline.length >= 3, 'v29: evidence has the source, program, firewall action and timeline');
+    const ph = e.timeline.map((x) => x.phase);
+    ok(ph[0] === 'probe' && ph.includes('trigger') && ph.includes('attribution') && ph[ph.length - 1] === 'block', 'v29: timeline runs probe -> trigger -> program -> block');
+    ok((await call('POST', '/api/evidence/verify', pack)).data.signature_ok === true, 'v29: an untouched pack verifies');
+    const forged = JSON.parse(JSON.stringify(pack)); forged.evidence.source_ip = '8.8.8.8';
+    const v2 = (await call('POST', '/api/evidence/verify', forged)).data;
+    ok(v2.hash_ok === false && v2.signature_ok === false, 'v29: an edited pack fails the hash and the signature');
+    const forged2 = JSON.parse(JSON.stringify(forged)); forged2.integrity.sha256 = require('node:crypto').createHash('sha256').update('x').digest('hex');
+    ok((await call('POST', '/api/evidence/verify', forged2)).data.signature_ok === false, 'v29: a forger cannot re-sign a pack without the server key');
+    const html = await fetch(base + `/api/incidents/${inc.id}/evidence?format=html&preview=1`, { headers: { Cookie: cookie } });
+    const ht = await html.text();
+    ok(html.status === 200 && ht.includes(pack.integrity.sha256) && !ht.includes('<script'), 'v29: printable evidence page shows the hash');
+    ok((await call('GET', '/api/incidents/999999/evidence')).status === 404, 'v29: unknown incident gives 404'); }
+  { const appjs = await fetch(base + '/app.js').then((r) => r.text()), mapjs = await fetch(base + '/map.js').then((r) => r.text()), css = await fetch(base + '/styles.css').then((r) => r.text());
+    ok(mapjs.includes('NgGlobe') && appjs.includes('heartbeat()') && appjs.includes('meshPanel') && appjs.includes('Export signed evidence') && appjs.includes('Unlock for my IP') && css.includes('backdrop-filter'), 'v29: globe, heartbeat, mesh, replay, evidence and cloak controls are shipped'); }
   // ---- 4. OT ports, anomaly, dead-man
   await t2({ pps: 120, connections: [{ ip: '45.33.32.160', lport: 502, state: 'ESTABLISHED' }] });
   let alr = await call('GET', '/api/alerts'); if (!Array.isArray(alr.data)) console.log('ALERTS?', alr.status, JSON.stringify(alr.data)); let al = alr.data;

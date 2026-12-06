@@ -178,6 +178,9 @@ try {
 // ---- account security columns ----
 addCol('ALTER TABLE users ADD COLUMN pin_hash TEXT');
 addCol('ALTER TABLE users ADD COLUMN totp_secret TEXT');
+addCol("ALTER TABLE devices ADD COLUMN cloak_ports TEXT NOT NULL DEFAULT '[]'");
+addCol('ALTER TABLE devices ADD COLUMN cloak_state TEXT');
+db.exec('CREATE TABLE IF NOT EXISTS cloak_unlocks (device_id INTEGER NOT NULL, ip TEXT NOT NULL, until INTEGER NOT NULL, PRIMARY KEY (device_id, ip))');
 addCol('ALTER TABLE users ADD COLUMN totp_on INTEGER NOT NULL DEFAULT 0');
 addCol('ALTER TABLE users ADD COLUMN email_otp INTEGER NOT NULL DEFAULT 0');
 addCol('ALTER TABLE users ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0'); // sandbox demo account: can look, cannot change anything

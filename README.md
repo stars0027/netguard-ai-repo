@@ -172,3 +172,10 @@ Port-scan false positives fixed (only service ports and pure SYNs count; outboun
 - Telegram alerts with Block/Ignore buttons (set `TELEGRAM_BOT_TOKEN` + `PUBLIC_URL`, link in Settings); PWA install.
 - Calm Mode banner, plain-language reason + undo on every block.
 - Batched metric writes and 1-minute summaries (30 days) keep SQLite fast.
+
+## v29 – Futuristic Command Center
+- Obsidian glass UI, live ECG heartbeat (gold/green nominal, amber under load, crimson during an incident).
+- Cyber globe (Canvas, drag to rotate) with laser arcs to your site; live topology mesh (gold nominal, red attacked, ice-blue isolated).
+- Incident "Replay & evidence": scrubber replays probe → trap → program → firewall block.
+- Port cloaking: choose ports per device (e.g. 22, 3389); the agent (`--enforce`) closes them to everyone; "Unlock for my IP (10 min)" opens them for the owner and closes them again by itself.
+- Signed evidence: `GET /api/incidents/:id/evidence` (JSON or `?format=html`) with SHA-256 + server HMAC; `POST /api/evidence/verify` checks a pack. Key file: `DATA_DIR/evidence.key` (back it up).

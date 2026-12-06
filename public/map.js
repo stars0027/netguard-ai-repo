@@ -175,3 +175,69 @@
   }
   window.NgMap = { create };
 })();
+
+// ---- v29: lightweight 3D cyber globe (plain Canvas 2D, no libraries). Laser arcs run from each attacker to the defended site.
+(function () {
+  'use strict';
+  const RAD = Math.PI / 180;
+  const vec = (lat, lon) => [Math.cos(lat * RAD) * Math.sin(lon * RAD), Math.sin(lat * RAD), Math.cos(lat * RAD) * Math.cos(lon * RAD)];
+  function create() {
+    const cv = document.createElement('canvas'); cv.className = 'globe'; cv.setAttribute('role', 'img'); cv.setAttribute('aria-label', 'Rotating 3D globe with attack arcs to your site');
+    const ctx = cv.getContext('2d');
+    let W = 0, H = 0, dpr = 1, rot = 0, tilt = 22 * RAD, markers = [], site = null, raf = 0, drag = null, dead = false, last = 0, idle = 0;
+    const reduce = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const size = () => { const r = cv.getBoundingClientRect(); if (!r.width) return false; dpr = Math.min(2, window.devicePixelRatio || 1); W = r.width; H = r.height; cv.width = W * dpr; cv.height = H * dpr; return true; };
+    const proj = (v, R, cx, cy) => { // spin around the vertical axis, then tilt toward the viewer
+      const c = Math.cos(rot), s = Math.sin(rot), x1 = v[0] * c - v[2] * s, z1 = v[0] * s + v[2] * c;
+      const ct = Math.cos(tilt), st = Math.sin(tilt), y2 = v[1] * ct - z1 * st, z2 = v[1] * st + z1 * ct;
+      return [cx + x1 * R, cy - y2 * R, z2];
+    };
+    const slerp = (a, b, t) => {
+      const d = Math.max(-1, Math.min(1, a[0] * b[0] + a[1] * b[1] + a[2] * b[2])), om = Math.acos(d), so = Math.sin(om);
+      if (so < 1e-4) return a.slice();
+      const k1 = Math.sin((1 - t) * om) / so, k2 = Math.sin(t * om) / so; return [a[0] * k1 + b[0] * k2, a[1] * k1 + b[1] * k2, a[2] * k1 + b[2] * k2];
+    };
+    const col = (m) => m.blocked ? '255,242,26' : m.demo ? '166,107,255' : '255,85,87';
+    function frame(ts) {
+      raf = requestAnimationFrame(frame);
+      if (dead || cv.hidden || !cv.isConnected || document.hidden) return;
+      if (!W && !size()) return;
+      const dt = Math.min(64, ts - (last || ts)); last = ts;
+      if (!drag && !reduce) rot += dt * 0.00012;
+      const cx = W / 2, cy = H / 2, R = Math.min(W, H) * 0.4;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
+      const g = ctx.createRadialGradient(cx - R * .3, cy - R * .35, R * .1, cx, cy, R * 1.02);
+      g.addColorStop(0, 'rgba(60,40,110,.55)'); g.addColorStop(1, 'rgba(12,10,22,.92)');
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, R, 0, 7); ctx.fill();
+      ctx.shadowColor = 'rgba(166,107,255,.8)'; ctx.shadowBlur = 18; ctx.strokeStyle = 'rgba(166,107,255,.75)'; ctx.lineWidth = 1.2; ctx.stroke(); ctx.shadowBlur = 0;
+      ctx.lineWidth = 1; ctx.strokeStyle = 'rgba(166,107,255,.2)'; // graticule
+      for (let lat = -60; lat <= 60; lat += 30) { ctx.beginPath(); let pen = false; for (let lon = -180; lon <= 180; lon += 6) { const p = proj(vec(lat, lon), R, cx, cy); if (p[2] > 0) { pen ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]); pen = true; } else pen = false; } ctx.stroke(); }
+      for (let lon = -180; lon < 180; lon += 30) { ctx.beginPath(); let pen = false; for (let lat = -90; lat <= 90; lat += 6) { const p = proj(vec(lat, lon), R, cx, cy); if (p[2] > 0) { pen ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]); pen = true; } else pen = false; } ctx.stroke(); }
+      if (!site) { ctx.fillStyle = 'rgba(245,245,239,.7)'; ctx.font = '12px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('Waiting for your site location…', cx, cy); return; }
+      const sv = vec(site.lat, site.lon), now = ts / 1000;
+      markers.slice(0, 25).forEach((m, i) => {
+        const av = vec(m.lat, m.lon), c = col(m), ph = ((now * 0.35 + i * 0.17) % 1);
+        const pts = []; for (let k = 0; k <= 40; k++) { const t = k / 40, v = slerp(av, sv, t), lift = 1 + 0.32 * Math.sin(Math.PI * t); pts.push(proj([v[0] * lift, v[1] * lift, v[2] * lift], R, cx, cy)); }
+        ctx.lineWidth = 1; ctx.strokeStyle = `rgba(${c},.22)`; ctx.beginPath(); let pen = false;
+        for (const p of pts) { if (p[2] > -0.05) { pen ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]); pen = true; } else pen = false; } ctx.stroke();
+        const hi = Math.floor(ph * 40); ctx.lineWidth = 2.2; ctx.shadowColor = `rgb(${c})`; ctx.shadowBlur = 10;
+        for (let k = Math.max(0, hi - 8); k < hi; k++) { const a = pts[k], b = pts[k + 1]; if (a[2] < -0.05 || b[2] < -0.05) continue; ctx.strokeStyle = `rgba(${c},${(k - (hi - 8)) / 8})`; ctx.beginPath(); ctx.moveTo(a[0], a[1]); ctx.lineTo(b[0], b[1]); ctx.stroke(); }
+        const o = proj(av, R, cx, cy); if (o[2] > 0) { ctx.fillStyle = `rgb(${c})`; ctx.beginPath(); ctx.arc(o[0], o[1], 3, 0, 7); ctx.fill(); }
+        ctx.shadowBlur = 0;
+      });
+      const sp = proj(sv, R, cx, cy);
+      if (sp[2] > 0) { const pr = (now % 1.6) / 1.6; ctx.strokeStyle = `rgba(255,242,26,${1 - pr})`; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(sp[0], sp[1], 4 + pr * 18, 0, 7); ctx.stroke(); ctx.fillStyle = '#FFF21A'; ctx.beginPath(); ctx.arc(sp[0], sp[1], 4.5, 0, 7); ctx.fill(); }
+    }
+    cv.addEventListener('pointerdown', (e) => { drag = { x: e.clientX, y: e.clientY }; try { cv.setPointerCapture(e.pointerId); } catch { /* ignore */ } });
+    cv.addEventListener('pointermove', (e) => { if (!drag) return; rot += (e.clientX - drag.x) * 0.006; tilt = Math.max(-1, Math.min(1, tilt + (e.clientY - drag.y) * 0.004)); drag = { x: e.clientX, y: e.clientY }; });
+    const up = () => { drag = null; }; cv.addEventListener('pointerup', up); cv.addEventListener('pointercancel', up);
+    const ro = window.ResizeObserver ? new ResizeObserver(() => { W = 0; }) : null; if (ro) ro.observe(cv);
+    raf = requestAnimationFrame(frame);
+    return {
+      el: cv,
+      setData(list, s) { markers = (list || []).filter((m) => typeof m.lat === 'number' && typeof m.lon === 'number'); if (s && typeof s.lat === 'number' && (!site || site.lon !== s.lon)) { site = { lat: s.lat, lon: s.lon }; rot = site.lon * RAD; } },
+      destroy() { dead = true; cancelAnimationFrame(raf); if (ro) ro.disconnect(); },
+    };
+  }
+  window.NgGlobe = { create };
+})();

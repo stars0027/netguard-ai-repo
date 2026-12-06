@@ -365,3 +365,22 @@ code,.code{font-family:var(--mono);font-size:12px;background:#151515;border:1px 
 /* v19: fallback sources. OSM is light, so it is inverted into a dark map; satellite is dimmed */
 .ngm-tile.osm{filter:invert(100%) hue-rotate(180deg) brightness(88%) contrast(95%) saturate(60%)}
 .ngm-tile.sat{filter:brightness(.55) contrast(1.1) saturate(.8)}
+
+/* ---- v29 command center: obsidian glass, neon edges, heartbeat, globe, mesh, replay */
+.view .panel{background:linear-gradient(160deg,rgba(255,255,255,.06),rgba(255,255,255,.012) 45%),rgba(16,13,26,.72);border:1px solid rgba(166,107,255,.34);box-shadow:inset 0 1px 0 rgba(255,255,255,.07),0 0 26px -12px rgba(166,107,255,.7),0 8px 28px -14px #000}
+@supports (backdrop-filter:blur(1px)){.view .panel{-webkit-backdrop-filter:blur(10px) saturate(1.3);backdrop-filter:blur(10px) saturate(1.3)}}
+.view .panel:hover{border-color:rgba(255,242,26,.55);box-shadow:inset 0 1px 0 rgba(255,255,255,.09),0 0 30px -8px rgba(255,242,26,.35),0 8px 28px -14px #000}
+.view .panel.alarm{box-shadow:inset 0 1px 0 rgba(255,255,255,.07),0 0 0 1px var(--crit),0 0 40px -8px rgba(255,85,87,.6)}
+.ecgrow{position:relative;margin:-4px 0 6px}.ecg{display:block;width:100%;height:60px;margin-top:8px}
+.bpm{position:absolute;left:6px;top:0;font:600 11px var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--ok)}
+.bpm[data-tone=load]{color:var(--warn)}.bpm[data-tone=crit]{color:var(--crit)}
+.globe{display:block;width:100%;height:min(52vh,420px);cursor:grab;touch-action:none}.globe:active{cursor:grabbing}
+.mesh{display:block;width:100%;height:min(46vh,360px)}
+.rchips{display:flex;flex-wrap:wrap;gap:6px;margin:6px 0}.rchip{padding:3px 10px;border:1px solid var(--line2);border-radius:99px;color:var(--muted);font-size:12px;transition:all .25s}
+.rchip.on{color:#111;background:var(--accent);border-color:var(--accent);box-shadow:0 0 12px rgba(255,242,26,.5)}
+.rbar{height:4px;background:var(--line);border-radius:4px;overflow:hidden}.rbar i{display:block;height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--crit))}
+.rslide{flex:1;min-width:120px;accent-color:var(--accent)}
+.rlog{display:grid;gap:4px;max-height:200px;overflow:auto}.rrow{display:flex;gap:10px;padding:5px 8px;border-left:3px solid var(--lav);background:rgba(255,255,255,.03);font-size:13px;animation:rin .3s}
+.rrow.trigger{border-color:var(--warn)}.rrow.attribution{border-color:var(--info)}.rrow.block{border-color:var(--ok)}
+@keyframes rin{from{opacity:0;transform:translateX(-8px)}to{opacity:1;transform:none}}
+@media (prefers-reduced-motion:reduce){.rrow{animation:none}}

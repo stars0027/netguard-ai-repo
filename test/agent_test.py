@@ -9,6 +9,11 @@ def check(cond, name):
     ok &= bool(cond)
     print(("  PASS " if cond else "  FAIL ") + name)
 
+r = a.complement_ranges(["10.0.0.5", "203.0.113.9"])
+check(r == ["0.0.0.0-10.0.0.4", "10.0.0.6-203.0.113.8", "203.0.113.10-255.255.255.255"], "port cloak: Windows block ranges leave out only the unlocked addresses")
+check(a.complement_ranges([]) == ["0.0.0.0-255.255.255.255"], "port cloak: with nothing unlocked every address is blocked")
+check(a.cloak_host([22], ["203.0.113.9"]) in ("on", "unsupported") and a.cloak_host([], []) in ("off", "unsupported"), "port cloak: applying and clearing never crashes")
+
 d = a.Anomaly(floor=300)
 for i in range(30):
     d.feed(100 + i % 5)

@@ -80,7 +80,7 @@ const publicDevice = (d) => {
   const st = engine.states.get(d.id);
   return {
     id: d.id, name: d.name, virtual: !!d.virtual, hostname: d.hostname, os: d.os, agent_version: d.agent_version,
-    enforce: !!d.enforce, isolated: !!d.isolated, iso_state: d.iso_state || null, mode: d.virtual ? 'demo' : (d.mode || 'live'), status: d.status, last_seen: d.last_seen, key_prefix: d.virtual ? null : d.key_prefix, created: d.created,
+    enforce: !!d.enforce, isolated: !!d.isolated, iso_state: d.iso_state || null, cloak_ports: (() => { try { return JSON.parse(d.cloak_ports || '[]'); } catch { return []; } })(), cloak_state: d.cloak_state || null, unlocks: d.virtual ? [] : db.prepare('SELECT ip, until FROM cloak_unlocks WHERE device_id=? AND until>?').all(d.id, Date.now()), mode: d.virtual ? 'demo' : (d.mode || 'live'), status: d.status, last_seen: d.last_seen, key_prefix: d.virtual ? null : d.key_prefix, created: d.created,
     live: st ? { pps: Math.round(st.lastPps), baseline: st.learned ? Math.round(st.mean) : null, state: engine.statusOf(st) } : null,
   };
 };
@@ -1031,6 +1031,96 @@ route('POST', '/api/telegram/webhook', 'hook', async (req, res, ctx) => {
   if (!telegram.ready() || req.headers['x-telegram-bot-api-secret-token'] !== telegram.secret()) throw bad('Forbidden', 403);
   try { await telegram.handleUpdate(ctx.body || {}); } catch (e) { console.error('telegram update failed:', e.message); }
   send(res, 200, { ok: true });
+});
+
+
+// ------------------------------------------------------------------ v29: port cloaking, signed evidence
+route('PUT', '/api/devices/:id/cloak', 'user', async (req, res, ctx) => {
+  const d = userDevice(ctx.user, ctx.params.id);
+  if (d.virtual) throw bad('This is a demo device. Cloaking only works on real devices.', 409);
+  const raw = Array.isArray(ctx.body.ports) ? ctx.body.ports : [];
+  const ports = [...new Set(raw.map(Number))];
+  if (ports.length > 20 || ports.some((p) => !Number.isInteger(p) || p < 1 || p > 65535)) throw bad('Give up to 20 port numbers between 1 and 65535');
+  db.prepare('UPDATE devices SET cloak_ports=? WHERE id=?').run(JSON.stringify(ports.sort((a, b) => a - b)), d.id);
+  if (!ports.length) db.prepare('DELETE FROM cloak_unlocks WHERE device_id=?').run(d.id);
+  engine.log(ctx.user.id, d.id, 'INFO', `${d.name}: cloaked ports ${ports.length ? ports.join(', ') : 'none'}`);
+  hub.emit(ctx.user.id, 'device', { id: d.id });
+  send(res, 200, { ok: true, ports, needs_enforce: !d.enforce, note: d.enforce ? null : 'The agent runs in monitor-only mode. Restart it with --enforce so it may close these ports.' });
+});
+route('POST', '/api/devices/:id/cloak/unlock', 'user', async (req, res, ctx) => {
+  const d = userDevice(ctx.user, ctx.params.id);
+  const ip = clientIp(req);
+  if (!ip || ip === 'unknown') throw bad('Could not work out your IP address', 400);
+  const until = Date.now() + 10 * 60000;
+  db.prepare('INSERT OR REPLACE INTO cloak_unlocks(device_id,ip,until) VALUES(?,?,?)').run(d.id, ip, until);
+  engine.log(ctx.user.id, d.id, 'WARN', `${d.name}: cloaked ports opened for ${ip} for 10 minutes`);
+  hub.emit(ctx.user.id, 'device', { id: d.id });
+  send(res, 200, { ok: true, ip, until });
+});
+route('DELETE', '/api/devices/:id/cloak/unlock', 'user', async (req, res, ctx) => {
+  const d = userDevice(ctx.user, ctx.params.id);
+  db.prepare('DELETE FROM cloak_unlocks WHERE device_id=?').run(d.id);
+  hub.emit(ctx.user.id, 'device', { id: d.id });
+  send(res, 200, { ok: true });
+});
+
+// Evidence pack: the incident timeline, program, source, location and firewall action, stamped with SHA-256 and an HMAC only this server can make.
+const EVKEY = (() => {
+  const f = path.join(DATA_DIR, 'evidence.key');
+  try { return fs.readFileSync(f, 'utf8').trim(); } catch { /* first use */ }
+  const k = crypto.randomBytes(32).toString('hex');
+  try { fs.writeFileSync(f, k, { mode: 0o600 }); } catch { /* read-only disk: key lives until restart */ }
+  return k;
+})();
+const canon = (v) => (v && typeof v === 'object') ? (Array.isArray(v) ? '[' + v.map(canon).join(',') + ']' : '{' + Object.keys(v).filter((k) => v[k] !== undefined).sort().map((k) => JSON.stringify(k) + ':' + canon(v[k])).join(',') + '}') : JSON.stringify(v === undefined ? null : v);
+const stamp = (body) => { const c = canon(body); return { sha256: crypto.createHash('sha256').update(c).digest('hex'), signature: crypto.createHmac('sha256', EVKEY).update(c).digest('hex') }; };
+const PHASE = { port_scan: 'probe', ot_probe: 'probe', exposed_service: 'probe', brute_force: 'probe', decoy_port: 'trigger', decoy_file: 'trigger', anomaly: 'trigger', flood: 'trigger', syn_flood: 'trigger', conn_flood: 'trigger', canary: 'trigger' };
+function buildEvidence(user, incId) {
+  const inc = db.prepare('SELECT * FROM incidents WHERE id=? AND user_id=?').get(incId, user.id);
+  if (!inc) throw bad('Incident not found', 404);
+  const als = db.prepare('SELECT id,type,severity,title,count,status,created,action,detail FROM alerts WHERE incident_id=? ORDER BY created,id').all(inc.id);
+  const procs = new Set(); let geo = null; const timeline = [];
+  for (const a of als) {
+    let d = {}; try { d = JSON.parse(a.detail || '{}'); } catch { /* ignore */ }
+    (d.procs || []).forEach((p) => procs.add(p)); if (d.geo && !geo) geo = d.geo;
+    timeline.push({ t: a.created, phase: PHASE[a.type] || 'trigger', alert_id: a.id, type: a.type, severity: a.severity, text: a.title, ports: d.ports || undefined, programs: d.procs || undefined });
+  }
+  const blocks = inc.src_ip ? db.prepare('SELECT id,ip,reason,why,source,created,active FROM blocks WHERE user_id=? AND ip=? ORDER BY created').all(user.id, inc.src_ip) : [];
+  if (procs.size) timeline.push({ t: timeline.length ? timeline[timeline.length - 1].t : inc.created, phase: 'attribution', text: 'Program identified: ' + [...procs].join(', '), programs: [...procs] });
+  const actions = blocks.map((b) => ({ t: b.created, ip: b.ip, mode: b.source, active: !!b.active, reason: b.why || b.reason }));
+  for (const b of blocks) timeline.push({ t: b.created, phase: 'block', text: `Firewall block on ${b.ip}: ${b.why || b.reason}` });
+  timeline.sort((a, b) => a.t - b.t);
+  return {
+    format: 'netguard-evidence/1',
+    incident: { id: inc.id, title: inc.title, severity: inc.severity, status: inc.status, device: inc.device_name, first_seen: inc.created, last_seen: inc.updated, alert_count: als.length },
+    source_ip: inc.src_ip || null, process_names: [...procs], geo_ip: geo,
+    firewall_actions: actions, timeline,
+  };
+}
+route('GET', '/api/incidents/:id/evidence', 'user', async (req, res, ctx) => {
+  const body = buildEvidence(ctx.user, Number(ctx.params.id));
+  const bundle = { generated: new Date().toISOString(), evidence: body, integrity: { algorithm: 'SHA-256 over canonical JSON of "evidence"; HMAC-SHA256 signed by the NetGuard server', ...stamp(body) } };
+  if (ctx.query.get('preview') !== '1') audit(ctx.user.id, clientIp(req), 'evidence_export', 'incident ' + body.incident.id);
+  if (ctx.query.get('format') === 'html') {
+    const e = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    const rows = body.timeline.map((x) => `<tr><td>${e(new Date(x.t).toISOString())}</td><td>${e(x.phase)}</td><td>${e(x.text)}</td></tr>`).join('');
+    const html = `<!doctype html><meta charset="utf-8"><title>NetGuard evidence #${body.incident.id}</title><style>body{font:14px system-ui;margin:32px;color:#111}td,th{border:1px solid #bbb;padding:5px 8px;text-align:left;font-size:13px}table{border-collapse:collapse;width:100%}code{word-break:break-all}</style>
+<h1>Forensic evidence pack</h1><p><b>${e(body.incident.title)}</b> · severity ${e(body.incident.severity)} · device ${e(body.incident.device)}</p>
+<p>Source IP: ${e(body.source_ip || 'n/a')} · Programs: ${e(body.process_names.join(', ') || 'n/a')}<br>Location: ${e(body.geo_ip ? [body.geo_ip.city, body.geo_ip.country, body.geo_ip.lat + ',' + body.geo_ip.lon].filter(Boolean).join(' · ') : 'n/a')}</p>
+<h2>Timeline</h2><table><tr><th>Time (UTC)</th><th>Step</th><th>Event</th></tr>${rows}</table>
+<h2>Firewall actions</h2><p>${body.firewall_actions.length ? body.firewall_actions.map((a) => e(a.ip + ' (' + a.mode + '): ' + a.reason)).join('<br>') : 'None recorded'}</p>
+<h2>Integrity</h2><p>Generated ${e(bundle.generated)}<br>SHA-256: <code>${bundle.integrity.sha256}</code><br>HMAC signature: <code>${bundle.integrity.signature}</code></p><p>Verify with POST /api/evidence/verify using the JSON version of this pack.</p>`;
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...HEADERS, 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'" });
+    return res.end(html);
+  }
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Disposition': `attachment; filename="netguard-evidence-${body.incident.id}.json"`, 'Cache-Control': 'no-store', ...HEADERS });
+  res.end(JSON.stringify(bundle, null, 2));
+});
+route('POST', '/api/evidence/verify', 'user', async (req, res, ctx) => {
+  const b = ctx.body || {};
+  if (!b.evidence || !b.integrity) throw bad('Not an evidence pack');
+  const s = stamp(b.evidence);
+  send(res, 200, { hash_ok: s.sha256 === b.integrity.sha256, signature_ok: !!b.integrity.signature && crypto.timingSafeEqual(Buffer.from(s.signature), Buffer.from(String(b.integrity.signature).padEnd(64, '0').slice(0, 64))) && s.signature === b.integrity.signature });
 });
 
 route('GET', '/api/audit', 'user', async (req, res, ctx) => {

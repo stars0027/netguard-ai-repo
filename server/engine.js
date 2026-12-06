@@ -267,13 +267,22 @@ const publicAlert = (r) => ({ ...r, detail: json(r.detail) });
 
 // ------------------------------------------------------------------ payload validation
 function str(v, max) { return typeof v === 'string' ? v.replace(/[^\x20-\x7e]/g, '').slice(0, max) : ''; }
+// Cloaked ports: closed to everyone except addresses the owner unlocked (each unlock lasts 10 minutes; the agent gets seconds left, not a clock time).
+function cloakFor(deviceId) {
+  const d = db.prepare('SELECT cloak_ports FROM devices WHERE id=?').get(deviceId);
+  let ports = []; try { ports = JSON.parse((d && d.cloak_ports) || '[]'); } catch { /* ignore */ }
+  const t = Date.now();
+  db.prepare('DELETE FROM cloak_unlocks WHERE until<=?').run(t);
+  const allow = db.prepare('SELECT ip, until FROM cloak_unlocks WHERE device_id=?').all(deviceId).map((r) => ({ ip: r.ip, secs: Math.max(1, Math.round((r.until - t) / 1000)) }));
+  return { ports, allow };
+}
 function normalize(raw) {
   const r = raw && typeof raw === 'object' ? raw : {};
   const arr = (v, max) => (Array.isArray(v) ? v.slice(0, max) : []);
   const t = {
     pps: clamp(r.pps, 0, 1e8, 0), hostname: str(r.hostname, 100), os: str(r.os, 60), agent_version: str(r.agent_version, 20),
     enforce: !!r.enforce, interval: clamp(r.interval, 1, 60, 2), power: str(r.power, 20),
-    decoy_hits: [], decoy_files: null, isolated: typeof r.isolated === 'string' ? r.isolated.slice(0, 20) : '',
+    decoy_hits: [], decoy_files: null, isolated: typeof r.isolated === 'string' ? r.isolated.slice(0, 20) : '', cloak_state: typeof r.cloak_state === 'string' ? r.cloak_state.slice(0, 12) : '',
     sources: [], connections: [], listening: [], auth_failures: {}, own_ips: [], enforced: [], syn_recv: {}, scans: {}, ot_hits: {}, anomaly: null,
   };
   for (const s of arr(r.sources, 500)) {
@@ -510,6 +519,7 @@ function ingest(device, raw, remoteAddr) {
       detail: { files: t.decoy_files.changed, dir: t.decoy_files.dir },
       action: 'Something is changing or encrypting files. Isolate this device now (Devices page), then check what program is running.' });
   }
+  if (t.cloak_state && t.cloak_state !== st.cloakState) { st.cloakState = String(t.cloak_state).slice(0, 12); db.prepare('UPDATE devices SET cloak_state=? WHERE id=?').run(st.cloakState, device.id); }
   if (t.isolated && t.isolated !== st.isoState) {
     st.isoState = t.isolated;
     db.prepare('UPDATE devices SET iso_state=? WHERE id=?').run(t.isolated, device.id);
@@ -520,7 +530,7 @@ function ingest(device, raw, remoteAddr) {
     baseline: st.learned ? Math.round(st.mean) : null, threshold: st.thr ? Math.round(st.thr) : null,
     learning: st.learned ? 1 : Math.min(1, st.n / AUTO.WARMUP), power: t.power || null, enforce: t.enforce,
   });
-  return { ok: true, blocks: desiredBlocks(userId, device.id), interval: t.interval, isolate: !!fresh(device).isolated };
+  return { ok: true, blocks: desiredBlocks(userId, device.id), interval: t.interval, isolate: !!fresh(device).isolated, cloak: cloakFor(device.id) };
 }
 
 function topSource(t, pps) {
@@ -652,7 +662,7 @@ function aiEngineStatus(userId) {
 }
 
 module.exports = {
-  plainReason, syncIncident, setIncidentStatus, flushMetrics, prune,
+  cloakFor,   plainReason, syncIncident, setIncidentStatus, flushMetrics, prune,
   getAgentActivityEngineStats, aiEngineStatus, recalibrateUser, AUTO,
   ingest, ingestEvent, addBlock, removeBlock, protectedReason, desiredBlocks, appliedCount, publicAlert, forgetDevice,
   log, stateFor, statusOf, states, deadman,

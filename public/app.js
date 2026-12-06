@@ -387,6 +387,101 @@
     return { ports: Array.from(new Set(ports)).slice(0, 12), pps: d.pps || d.pkts_per_s || d.peak_pps || null, blocked: /^(\[Demo\] )?Blocked/.test(a.action || '') };
   }
 
+
+  // ---- v29: live ECG heartbeat, topology mesh, incident replay + signed evidence
+  const animate = (cv, draw) => { let n = 0, seen = false, raf = 0; const f = (t) => { if (cv.isConnected) seen = true; else if (seen || ++n > 300) return; if (!document.hidden && seen) draw(t); raf = requestAnimationFrame(f); }; raf = requestAnimationFrame(f); return () => cancelAnimationFrame(raf); };
+  const fit = (cv) => { const r = cv.getBoundingClientRect(), d = Math.min(2, window.devicePixelRatio || 1); if (!r.width) return null; if (cv.width !== Math.round(r.width * d)) { cv.width = Math.round(r.width * d); cv.height = Math.round(r.height * d); } return { w: r.width, h: r.height, d }; };
+  const pulseLevel = () => {
+    if ((S.incs || []).some((i) => i.severity === 'critical' || i.severity === 'high')) return 'crit';
+    if ((S.incs || []).length) return 'load';
+    const ls = Object.values(S.live || {}); return ls.some((l) => l && l.baseline > 0 && l.pps > l.baseline * 2.2) ? 'load' : 'ok';
+  };
+  function heartbeat() {
+    const cv = el('canvas', { class: 'ecg', role: 'img', 'aria-label': 'Live network heartbeat' }), bpm = el('span', { class: 'bpm' }, '');
+    const g = (p, c, w) => Math.exp(-((p - c) * (p - c)) / (2 * w * w));
+    const wave = (p) => 0.12 * g(p, .14, .035) - 0.14 * g(p, .27, .011) + 1 * g(p, .31, .011) - 0.32 * g(p, .35, .012) + 0.2 * g(p, .56, .05);
+    const reduce = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+    let buf = [], cur = 0, phase = 0, lastT = 0, lvl = 'ok', shown = '';
+    const CFG = { ok: { beat: 190, spd: 70, amp: 1, bpm: 62, name: 'Nominal' }, load: { beat: 110, spd: 130, amp: 1.15, bpm: 98, name: 'Under load' }, crit: { beat: 62, spd: 210, amp: 1.5, bpm: 148, name: 'ACTIVE INCIDENT' } };
+    animate(cv, (t) => {
+      const f = fit(cv); if (!f) return; const dt = Math.min(0.05, (t - (lastT || t)) / 1000); lastT = t;
+      lvl = pulseLevel(); const c = CFG[lvl]; if (shown !== lvl) { shown = lvl; bpm.textContent = `${c.bpm} bpm · ${c.name}`; bpm.dataset.tone = lvl; }
+      const ctx = cv.getContext('2d'); ctx.setTransform(f.d, 0, 0, f.d, 0, 0); ctx.clearRect(0, 0, f.w, f.h);
+      if (buf.length !== Math.ceil(f.w)) { buf = new Array(Math.ceil(f.w)).fill(0); cur = 0; }
+      const adv = Math.max(1, Math.round(c.spd * dt * (reduce ? 0.3 : 1)));
+      for (let i = 0; i < adv; i++) { phase = (phase + 1 / c.beat) % 1; const j = lvl === 'crit' ? (Math.random() - .5) * .12 : 0; buf[cur] = wave(phase) * c.amp + j; cur = (cur + 1) % buf.length; }
+      const mid = f.h * .62, sc = f.h * .5, gap = 18, col = lvl === 'crit' ? '#ff5557' : lvl === 'load' ? '#e69a4a' : null;
+      let st; if (col) st = col; else { st = ctx.createLinearGradient(0, 0, f.w, 0); st.addColorStop(0, '#FFF21A'); st.addColorStop(1, '#4ade80'); }
+      ctx.strokeStyle = st; ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.shadowColor = col || '#9be86a'; ctx.shadowBlur = 8;
+      ctx.beginPath(); let pen = false;
+      for (let k = gap; k < buf.length; k++) { const idx = (cur + k) % buf.length, y = mid - buf[idx] * sc; pen ? ctx.lineTo(k, y) : ctx.moveTo(k, y); pen = true; }
+      ctx.stroke(); ctx.shadowBlur = 0;
+    });
+    return { cv, bpm };
+  }
+  function meshPanel() {
+    const cv = el('canvas', { class: 'mesh', role: 'img', 'aria-label': 'Live network topology: gateway and protected devices' });
+    const state = (d) => (S.incs || []).some((i) => i.device_id === d.id) ? 'atk' : (d.iso_state === 'on' || d.isolated) ? 'iso' : (!d.virtual && d.status !== 'online') ? 'off' : 'ok';
+    const COL = { atk: '255,85,87', iso: '120,200,255', off: '140,140,150', ok: '255,242,26' };
+    animate(cv, (t) => {
+      const f = fit(cv); if (!f) return; const ctx = cv.getContext('2d'); ctx.setTransform(f.d, 0, 0, f.d, 0, 0); ctx.clearRect(0, 0, f.w, f.h);
+      const devs = (S.devices || []).slice(0, 16), cx = f.w / 2, cy = f.h / 2, R = Math.min(f.w * .4, f.h * .38), s = t / 1000;
+      ctx.textAlign = 'center'; ctx.font = '11px sans-serif';
+      devs.forEach((d, i) => {
+        const a = (i / Math.max(devs.length, 1)) * Math.PI * 2 - Math.PI / 2, x = cx + Math.cos(a) * R, y = cy + Math.sin(a) * R, k = state(d), c = COL[k];
+        ctx.strokeStyle = `rgba(${c},.45)`; ctx.lineWidth = 1.4; ctx.setLineDash(k === 'iso' ? [4, 5] : []); ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(x, y); ctx.stroke(); ctx.setLineDash([]);
+        if (k !== 'off' && k !== 'iso') { const q = (s * (k === 'atk' ? 1.4 : .5) + i * .2) % 1, px = cx + (x - cx) * q, py = cy + (y - cy) * q; ctx.fillStyle = `rgba(${c},.9)`; ctx.beginPath(); ctx.arc(px, py, 2.4, 0, 7); ctx.fill(); }
+        const pulse = k === 'atk' ? 1 + .35 * Math.sin(s * 7) : k === 'ok' ? 1 + .08 * Math.sin(s * 2 + i) : 1;
+        ctx.shadowColor = `rgb(${c})`; ctx.shadowBlur = k === 'atk' ? 22 : 12; ctx.fillStyle = `rgba(${c},.2)`; ctx.beginPath(); ctx.arc(x, y, 14 * pulse, 0, 7); ctx.fill();
+        ctx.strokeStyle = `rgb(${c})`; ctx.lineWidth = 2; ctx.fillStyle = '#12101a'; ctx.beginPath(); ctx.arc(x, y, 8, 0, 7); ctx.fill(); ctx.stroke(); ctx.shadowBlur = 0;
+        ctx.fillStyle = 'rgba(245,245,239,.85)'; ctx.fillText(d.name.length > 16 ? d.name.slice(0, 15) + '…' : d.name, x, y + (y > cy ? 28 : -22));
+        if (k === 'iso') { ctx.fillStyle = 'rgb(' + c + ')'; ctx.fillText('ISOLATED', x, y + (y > cy ? 40 : -34)); }
+      });
+      ctx.shadowColor = '#A66BFF'; ctx.shadowBlur = 20; ctx.fillStyle = '#1b1530'; ctx.strokeStyle = '#A66BFF'; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.arc(cx, cy, 16, 0, 7); ctx.fill(); ctx.stroke(); ctx.shadowBlur = 0;
+      ctx.fillStyle = '#f5f5ef'; ctx.fillText('Gateway', cx, cy + 32);
+      if (!devs.length) ctx.fillText('Add a device to see it on the mesh', cx, cy - 36);
+    });
+    return el('section', { class: 'panel pad' }, el('div', { class: 'head' }, el('h2', {}, 'Live topology mesh'),
+      el('span', { class: 'meta legend' }, el('i', { class: 'sw', style: 'background:#FFF21A' }), 'nominal', el('i', { class: 'sw', style: 'background:#ff5557' }), 'under attack', el('i', { class: 'sw', style: 'background:#78c8ff' }), 'isolated')), cv);
+  }
+  const download = (name, text) => { const a = el('a', { href: URL.createObjectURL(new Blob([text], { type: 'application/json' })), download: name }); document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); };
+  const STEPS = [['probe', 'First probe'], ['trigger', 'Trap / anomaly triggered'], ['attribution', 'Program identified'], ['block', 'Firewall block']];
+  async function openIncident(i) {
+    let pack; try { pack = await api('GET', `/api/incidents/${i.id}/evidence?preview=1`); } catch (e) { toast(e.message, true); return; }
+    const ev = pack.evidence, tl = ev.timeline, n = tl.length;
+    const chips = STEPS.map(([k, label]) => el('span', { class: 'rchip', 'data-k': k }, label));
+    const log = el('div', { class: 'rlog', role: 'log', 'aria-live': 'polite' }), bar = el('div', { class: 'rbar' }, el('i', {}));
+    const slider = el('input', { type: 'range', min: 0, max: 1000, value: 0, 'aria-label': 'Replay position', class: 'rslide' }), pos = el('span', { class: 'muted small' }, '');
+    const playBtn = el('button', { class: 'btn sm primary', type: 'button' }, 'Play');
+    let timer = null;
+    const paint = () => {
+      const p = Number(slider.value) / 1000, shown = n <= 1 ? (p > 0 ? n : 0) : tl.filter((_, k) => k / (n - 1) <= p + 1e-9).length;
+      const seen = new Set(tl.slice(0, shown).map((x) => x.phase));
+      chips.forEach((c) => c.classList.toggle('on', seen.has(c.dataset.k)));
+      bar.firstChild.style.width = (p * 100) + '%';
+      log.replaceChildren(...tl.slice(0, shown).map((x) => el('div', { class: 'rrow ' + x.phase }, el('span', { class: 'k' }, new Date(x.t).toLocaleTimeString()), el('span', {}, x.text))));
+      pos.textContent = shown ? `Step ${shown} of ${n}` : 'Press Play or drag the slider';
+    };
+    const stop = () => { if (timer) clearInterval(timer); timer = null; playBtn.textContent = 'Play'; };
+    playBtn.onclick = () => { if (timer) return stop(); if (Number(slider.value) >= 1000) slider.value = 0; playBtn.textContent = 'Pause'; timer = setInterval(() => { slider.value = Math.min(1000, Number(slider.value) + 6); paint(); if (Number(slider.value) >= 1000) stop(); }, 40); };
+    slider.oninput = () => { stop(); paint(); };
+    const close = () => { stop(); m.remove(); document.removeEventListener('keydown', esc, true); }, esc = (e) => { if (e.key === 'Escape') close(); };
+    const m = el('div', { class: 'palette', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Incident details', onclick: (e) => { if (e.target === m) close(); } },
+      el('div', { class: 'palette-box forensic' },
+        el('div', { class: 'head' }, el('h2', {}, el('span', { class: 'sev ' + i.severity }, i.severity), ' ' + i.title), el('button', { class: 'btn sm', onclick: close }, 'Close')),
+        el('p', { class: 'muted small' }, i.why),
+        el('div', { class: 'frow' }, el('span', { class: 'k' }, 'Source'), el('span', { class: 'v' }, [ev.source_ip, ev.geo_ip && [ev.geo_ip.city, ev.geo_ip.country].filter(Boolean).join(', ')].filter(Boolean).join(' · ') || '—')),
+        el('div', { class: 'frow' }, el('span', { class: 'k' }, 'Program'), el('span', { class: 'v' }, ev.process_names.join(', ') || '—')),
+        el('p', { class: 'geosec' }, 'Time-travel replay'), el('div', { class: 'rchips' }, chips), bar,
+        el('div', { class: 'inline', style: 'margin:8px 0' }, playBtn, slider, pos), log,
+        el('p', { class: 'geosec' }, 'Tamper-proof evidence'),
+        el('p', { class: 'muted small', style: 'word-break:break-all' }, 'SHA-256: ' + pack.integrity.sha256),
+        el('div', { class: 'inline' },
+          el('button', { class: 'btn primary', onclick: async () => { try { const full = await api('GET', `/api/incidents/${i.id}/evidence`); download(`netguard-evidence-${i.id}.json`, JSON.stringify(full, null, 2)); toast('Signed evidence downloaded'); } catch (e) { toast(e.message, true); } } }, 'Export signed evidence'),
+          el('a', { class: 'btn', href: `/api/incidents/${i.id}/evidence?format=html&preview=1`, target: '_blank', rel: 'noopener' }, 'Printable version'))));
+    document.addEventListener('keydown', esc, true); document.body.append(m); paint();
+  }
+
   // Map panel with a switch between the real map and the old tactical grid (the radar canvas passed in).
   function geoPanel(radarCanvas) {
     let map = null, alive = true, view = 'map', siteCoords = null;
@@ -394,8 +489,10 @@
     const wrap = el('div', { class: 'radarbox mapbox' });
     const mapBtn = el('button', { class: 'btn sm', type: 'button', 'aria-pressed': 'true' }, 'Geographic map');
     const gridBtn = el('button', { class: 'btn sm', type: 'button', 'aria-pressed': 'false' }, 'Tactical grid');
-    const setView = (v) => { view = v; mapBtn.setAttribute('aria-pressed', String(v === 'map')); gridBtn.setAttribute('aria-pressed', String(v === 'grid')); if (map) map.el.hidden = v !== 'map'; radarCanvas.hidden = v !== 'grid'; };
-    mapBtn.onclick = () => setView('map'); gridBtn.onclick = () => setView('grid');
+    const globeBtn = el('button', { class: 'btn sm', type: 'button', 'aria-pressed': 'false' }, 'Cyber globe');
+    const globe = window.NgGlobe ? window.NgGlobe.create() : null; if (globe) globe.el.hidden = true;
+    const setView = (v) => { view = v; mapBtn.setAttribute('aria-pressed', String(v === 'map')); gridBtn.setAttribute('aria-pressed', String(v === 'grid')); globeBtn.setAttribute('aria-pressed', String(v === 'globe')); if (map) map.el.hidden = v !== 'map'; if (globe) globe.el.hidden = v !== 'globe'; radarCanvas.hidden = v !== 'grid'; };
+    mapBtn.onclick = () => setView('map'); gridBtn.onclick = () => setView('grid'); globeBtn.onclick = () => setView(globe ? 'globe' : 'map');
     const cardFor = (m, close) => {
       const g = m.geo || {}, a = m.alert, f = attackFacts(a);
       const kv = (k, v) => v ? el('div', { class: 'frow' }, el('span', { class: 'k' }, k), el('span', { class: 'v' }, v)) : null;
@@ -409,6 +506,7 @@
     };
     map = window.NgMap ? window.NgMap.create({ renderCard: cardFor }) : null;
     if (map) wrap.append(map.el); else wrap.append(el('p', { class: 'muted' }, 'The map could not start in this browser. Use the tactical grid.'));
+    if (globe) wrap.append(globe.el);
     wrap.append(radarCanvas); radarCanvas.hidden = true;
 
     async function build(focusIp) {
@@ -438,6 +536,7 @@
       for (const m of placed) m.id = m.key; // keep demo and real sources apart even if the address matched
       for (const m of placed) m.label = m.key.slice(2);
       map.setMarkers(placed);
+      if (globe) globe.setData(placed, siteCoords);
       status.textContent = placed.length ? `${placed.length} attack origin${placed.length === 1 ? '' : 's'} on the map` + (items.length > placed.length ? `, ${items.length - placed.length} without a public location (internal or lookup unavailable)` : '') + '. Click a marker for details.'
         : S.alerts.length || S.demoAlerts.length ? 'No attack origins with a public location yet. Internal addresses cannot be placed on a map.' : 'No attacks seen yet. When an alert arrives the map flies to where it came from.';
       const want = focusIp || (S.mapFocus && ('r:' + S.mapFocus.src_ip)) ;
@@ -447,8 +546,8 @@
     build(S.mapFocus ? 'r:' + S.mapFocus.src_ip : null);
     // a new alert (real or demo) arrives: fly to it
     S.onAlert = async (a) => { if (!alive || !a.src_ip) return; const key = (a.demo ? 'd:' : 'r:') + a.src_ip; await build(); if (map) map.select(key, true); };
-    const prev = current.cleanup; current.cleanup = () => { alive = false; S.onAlert = null; if (map) map.destroy(); if (prev) prev(); };
-    const head = el('span', { class: 'inline' }, mapBtn, gridBtn);
+    const prev = current.cleanup; current.cleanup = () => { alive = false; S.onAlert = null; if (map) map.destroy(); if (globe) globe.destroy(); if (prev) prev(); };
+    const head = el('span', { class: 'inline' }, mapBtn, globeBtn, gridBtn);
     return { el: el('div', {}, wrap, status), toggle: head, rebuild: () => build() };
   }
 
@@ -786,7 +885,7 @@
       el('section', { class: 'panel pad' }, el('div', { class: 'head' }, el('h2', {}, 'Top attackers'), el('span', { class: 'meta' }, '7 days')), atkBox));
     // ---- calm mode: one line that says whether anything needs you; incidents group related alerts per attacker
     const calm = el('section', { class: 'panel pad', id: 'calm' }), incList = el('div', { style: 'display:grid;gap:10px;margin-top:12px' });
-    let calmOpen = false, calmAt = 0;
+    let calmOpen = false, calmAt = 0; const hb = heartbeat(), hbRow = el('div', { class: 'ecgrow' }, hb.cv, hb.bpm);
     const sandbox = () => !!(S.me && S.me.sandbox);
     function incCard(i) {
       const acts = [];
@@ -794,6 +893,7 @@
       if (i.device_id && !sandbox()) acts.push(el('button', { class: 'btn sm', onclick: async () => { if (!confirm(`Isolate ${i.device_name}? It loses all network access except to NetGuard until you release it on the Devices page.`)) return; try { const r = await api('POST', `/api/devices/${i.device_id}/isolate`, { on: true }); toast(r.note || 'Isolation requested'); } catch (e) { toast(e.message, true); } } }, 'Isolate device'));
       const a0 = (S.alerts || []).find((x) => x.id === i.first_alert_id);
       if (a0) acts.push(el('button', { class: 'btn sm', onclick: () => openForensics(a0) }, 'Details'));
+      acts.push(el('button', { class: 'btn sm', onclick: () => openIncident(i) }, 'Replay & evidence'));
       acts.push(el('button', { class: 'btn sm', onclick: async () => { try { await api('PATCH', `/api/incidents/${i.id}`, { status: 'resolved' }); paintCalm(); loadAlerts && loadAlerts(); } catch (e) { toast(e.message, true); } } }, 'Resolve'));
       return el('div', { class: 'panel pad', style: 'background:var(--bg)' },
         el('div', { class: 'head' }, el('b', {}, i.title), el('span', { class: 'sev ' + i.severity }, i.severity)),
@@ -803,11 +903,12 @@
     }
     async function paintCalm() {
       let inc; try { inc = await api('GET', '/api/incidents'); } catch { return; }
-      calmAt = Date.now();
+      calmAt = Date.now(); S.incs = inc;
       const n = inc.length, hot = inc.some((i) => i.severity === 'critical' || i.severity === 'high');
       calm.style.borderLeft = '6px solid ' + (n ? (hot ? 'var(--crit)' : 'var(--warn)') : 'var(--ok)');
       incList.replaceChildren(...inc.map(incCard));
       calm.replaceChildren(...[
+        hbRow,
         el('div', { class: 'head', style: 'align-items:center' },
           el('h2', { 'data-tone': n ? (hot ? 'crit' : 'warn') : 'ok' }, n ? `${n} incident${n === 1 ? '' : 's'} need${n === 1 ? 's' : ''} attention` : '✔ All clear'),
           n ? el('button', { class: 'btn sm', onclick: () => { calmOpen = !calmOpen; paintCalm(); } }, calmOpen ? 'Hide' : 'Show') : null),
@@ -819,7 +920,7 @@
     const tickBefore = current.tick; current.tick = () => { if (Date.now() - calmAt > 8000) paintCalm(); tickBefore(); };
     return el('section', { class: 'view grid' },
       calm, loadingBox, prot.node, statsNote, empty, banner, kpis,
-      chartRow, radarRow, insightsRow,
+      chartRow, radarRow, meshPanel(), insightsRow,
       el('p', { class: 'foot' }, 'Dashed line = anomaly threshold learned from this device\'s own normal traffic'));
   }
 
@@ -871,6 +972,15 @@
               if (on && !confirm(`Isolate ${d.name}?\n\nIt will lose ALL network access except to NetGuard (and DNS), so a compromised machine cannot spread or leak data. Release it here at any time. Needs the agent running with --enforce.`)) return;
               try { const r = await api('POST', `/api/devices/${d.id}/isolate`, { on }); await loadDevices(); paint(); toast(r.note || (on ? 'Isolation requested. It applies within a few seconds.' : 'Isolation released')); } catch (e) { toast(e.message, true); }
             } }, d.isolated ? 'Release isolation' : 'Isolate device'),
+            d.virtual ? null : el('button', { class: 'btn sm', onclick: async () => {
+              const cur = (d.cloak_ports || []).join(', ');
+              const v = prompt('Cloak these ports (comma separated, e.g. 22, 3389). They are closed to everyone until you unlock them for your own IP. Leave empty to turn cloaking off.', cur); if (v == null) return;
+              const ports = v.split(/[,\s]+/).filter(Boolean).map(Number);
+              try { const r = await api('PUT', `/api/devices/${d.id}/cloak`, { ports }); await loadDevices(); paint(); toast(r.note || (r.ports.length ? 'Ports cloaked. It applies within a few seconds.' : 'Cloaking off')); } catch (e) { toast(e.message, true); }
+            } }, (d.cloak_ports || []).length ? `Cloaked: ${d.cloak_ports.join(', ')}${d.cloak_state === 'on' ? ' ✓' : ''}` : 'Cloak ports'),
+            d.virtual || !(d.cloak_ports || []).length ? null : (() => { const u = (d.unlocks || [])[0]; return el('button', { class: 'btn sm' + (u ? ' danger' : ' primary'), onclick: async () => {
+              try { if (u) { await api('DELETE', `/api/devices/${d.id}/cloak/unlock`); toast('Cloaked ports closed again'); } else { const r = await api('POST', `/api/devices/${d.id}/cloak/unlock`, {}); toast(`Open for ${r.ip} for 10 minutes. It closes by itself.`); } await loadDevices(); paint(); } catch (e) { toast(e.message, true); }
+            } }, u ? `Lock now (open for ${Math.max(1, Math.ceil((u.until - Date.now()) / 60000))} min)` : 'Unlock for my IP (10 min)'); })(),
             d.virtual ? null : el('button', { class: 'btn sm', onclick: () => keyArea.replaceChildren(installBox(null, false)) }, 'Install commands'),
             d.virtual ? null : el('button', { class: 'btn sm', onclick: async () => { const n = prompt('New name for this device', d.name); if (n == null || !n.trim()) return; try { await api('PATCH', `/api/devices/${d.id}`, { name: n }); await loadDevices(); paint(); toast('Renamed'); } catch (e) { toast(e.message, true); } } }, 'Rename'),
             el('button', { class: 'btn sm', onclick: async () => { if (!confirm('Rotate the API key? The agent stops working until you update it.')) return; const r = await api('POST', `/api/devices/${d.id}/rotate-key`, {}); keyArea.replaceChildren(installBox(r.api_key)); } }, 'New key'),
