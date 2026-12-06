@@ -28,6 +28,66 @@ const RISKY_PORTS = {
 // v24: fully autonomous detection. These constants replace the user-editable thresholds, so nobody can break detection (or cause a false-alert storm) by typing small numbers.
 const AUTO = { WARMUP: 15, SIGMA: 4.0, FLOOR_PPS: 500, EXTREME_PPS: 1500, SCAN_PORTS: 15, AUTH_FAILS: 6, SYN_RECV: 50, CONN: 100, EMA_ALPHA: 0.05 };
 const K = { low: 6, medium: 4, high: 3 };
+// v28: plain-language explanations, incident grouping, batched metric writes
+const TYPE_NAMES = { port_scan: 'Port scan', brute_force: 'Password guessing', flood: 'Traffic flood', syn_flood: 'SYN flood', conn_flood: 'Connection flood', anomaly: 'Unusual traffic', ot_probe: 'Factory-system probe', exposed_service: 'Exposed service', decoy_port: 'Decoy trap touched', decoy_file: 'Ransomware tripwire', canary: 'Trap link opened', device_offline: 'Device offline', heartbeat_lost: 'Agent went silent' };
+const WHY = {
+  port_scan: 'This address tried many different doors (ports) on your device within seconds. That is how attackers look for a way in.',
+  brute_force: 'This address failed to log in many times in a row. That looks like someone guessing passwords.',
+  flood: 'This address sent far more traffic than your device normally sees, which can knock a service offline.',
+  syn_flood: 'This address opened a huge number of half-finished connections, a classic way to overload a server.',
+  conn_flood: 'This address opened an unusually large number of connections at once.',
+  anomaly: 'Your device saw a traffic spike far above its learned normal, and this address was the main source.',
+  ot_probe: 'This address touched a factory-control port (Modbus, S7, DNP3 or OPC UA). Nothing outside should talk to those.',
+  decoy_port: 'This address connected to a fake service that NetGuard set up as a trap. No real user has any reason to do that.',
+  canary: 'This address opened a trap link that only someone snooping around would find.',
+};
+const plainReason = (type) => WHY[type] || 'NetGuard saw this address behave like an attacker.';
+const SEVR = { low: 1, medium: 2, high: 3, critical: 4, info: 0 };
+function attachIncident(userId, device, a, alertId, t, demo) {
+  const key = a.src_ip ? 'ip:' + a.src_ip : 'dev:' + device.id;
+  const name = TYPE_NAMES[a.type] || String(a.type).replace(/_/g, ' ');
+  let inc = db.prepare("SELECT * FROM incidents WHERE user_id=? AND key=? AND demo=? AND status='open' AND updated>? ORDER BY id DESC LIMIT 1").get(userId, key, demo, t - 1800000);
+  if (!inc) {
+    const r = db.prepare('INSERT INTO incidents(user_id,key,src_ip,device_id,device_name,title,severity,status,alerts,types,created,updated,demo) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
+      .run(userId, key, a.src_ip || null, device.id, device.name, `${a.src_ip || device.name}: ${name}`, a.severity, 'open', 1, JSON.stringify([name]), t, t, demo);
+    inc = { id: Number(r.lastInsertRowid) };
+  } else {
+    const types = JSON.parse(inc.types || '[]'); if (!types.includes(name)) types.push(name);
+    const sev = (SEVR[a.severity] || 0) > (SEVR[inc.severity] || 0) ? a.severity : inc.severity;
+    db.prepare('UPDATE incidents SET alerts=alerts+1, types=?, severity=?, title=?, updated=? WHERE id=?').run(JSON.stringify(types), sev, `${a.src_ip || device.name}: ${types.join(' + ')}`, t, inc.id);
+  }
+  db.prepare('UPDATE alerts SET incident_id=? WHERE id=?').run(inc.id, alertId);
+  hub.emit(userId, 'incident', { id: inc.id });
+}
+// keep an incident's status in step with its alerts (all resolved = resolved)
+function syncIncident(alertId) {
+  const a = db.prepare('SELECT incident_id FROM alerts WHERE id=?').get(alertId);
+  if (!a || !a.incident_id) return;
+  const open = db.prepare("SELECT COUNT(*) c FROM alerts WHERE incident_id=? AND status!='resolved'").get(a.incident_id).c;
+  db.prepare('UPDATE incidents SET status=? WHERE id=?').run(open ? 'open' : 'resolved', a.incident_id);
+}
+function setIncidentStatus(userId, id, status) {
+  const inc = db.prepare('SELECT id FROM incidents WHERE id=? AND user_id=?').get(id, userId);
+  if (!inc) return false;
+  db.prepare('UPDATE alerts SET status=? WHERE incident_id=? AND user_id=?').run(status === 'resolved' ? 'resolved' : 'open', id, userId);
+  db.prepare('UPDATE incidents SET status=?, updated=? WHERE id=?').run(status, now(), id);
+  hub.emit(userId, 'incident', { id });
+  return true;
+}
+// metrics are queued and written in one transaction every 2 s (far fewer disk writes than one INSERT per heartbeat)
+const metricQ = [];
+function flushMetrics() {
+  if (!metricQ.length) return;
+  const rows = metricQ.splice(0, metricQ.length);
+  try {
+    db.exec('BEGIN');
+    const ins = db.prepare('INSERT INTO metrics(device_id,ts,pps,conns) VALUES(?,?,?,?)');
+    for (const r of rows) { try { ins.run(r[0], r[1], r[2], r[3]); } catch { /* device deleted meanwhile */ } }
+    db.exec('COMMIT');
+  } catch (e) { try { db.exec('ROLLBACK'); } catch { /* ignore */ } console.error('metrics flush:', e.message); }
+}
+setInterval(flushMetrics, 2000).unref();
+process.on('exit', flushMetrics);
 const MULT = { low: 3, medium: 2.2, high: 1.6 };
 const MIN_DELTA = { low: 150, medium: 80, high: 40 };
 
@@ -101,8 +161,11 @@ function addBlock(userId, { ip, reason, source = 'auto', scope = 'fleet', device
     if (n >= max) { log(userId, deviceId, 'WARN', `Safety brake: ${max} automatic blocks in the last hour, so ${ip} was NOT blocked. Review the alerts and block by hand if needed.`); return { block: null, created: false, limited: true }; }
   }
   const t = now();
-  const r = db.prepare('INSERT INTO blocks(user_id,device_id,ip,reason,source,scope,alert_id,active,created,expires,demo) VALUES(?,?,?,?,?,?,?,1,?,?,?)')
-    .run(userId, scope === 'device' ? deviceId : null, ip, reason.slice(0, 300), source, scope, alertId, t, ttlMin > 0 ? t + ttlMin * 60000 : null, demo ? 1 : 0);
+  const al = alertId ? db.prepare('SELECT type FROM alerts WHERE id=?').get(alertId) : null;
+  const who = source === 'auto' ? 'NetGuard blocked it automatically.' : 'You approved this block.';
+  const why = al ? plainReason(al.type) + ' ' + who : (source === 'auto' ? 'NetGuard blocked this address automatically because it behaved like an attacker.' : 'You blocked this address by hand.');
+  const r = db.prepare('INSERT INTO blocks(user_id,device_id,ip,reason,source,scope,alert_id,active,created,expires,demo,why) VALUES(?,?,?,?,?,?,?,1,?,?,?,?)')
+    .run(userId, scope === 'device' ? deviceId : null, ip, reason.slice(0, 300), source, scope, alertId, t, ttlMin > 0 ? t + ttlMin * 60000 : null, demo ? 1 : 0, why);
   const block = db.prepare('SELECT * FROM blocks WHERE id=?').get(Number(r.lastInsertRowid));
   hub.emit(userId, 'block', { ...block, applied: 0 });
   log(userId, deviceId, 'OK', `${demo ? '[Demo] ' : ''}Firewall rule created: block ${ip} (${source}, ${scope === 'fleet' ? 'all devices' : 'one device'})`);
@@ -130,7 +193,7 @@ function enrichGeo(userId, id, ip) {
     hub.emit(userId, 'alert_update', { id, updated: now(), detail: d });
   }).catch(() => {});
 }
-const fresh = (d) => db.prepare('SELECT mode FROM devices WHERE id=?').get(d.id) || d; // mode may change while the agent is running
+const fresh = (d) => db.prepare('SELECT mode, isolated FROM devices WHERE id=?').get(d.id) || d; // mode may change while the agent is running
 function raise(device, a) {
   if (device.virtual && a.src_ip) { const tool = require('./geo').sampleTool(a.src_ip); a.detail = { ...(a.detail || {}), sample: true, ...(tool ? { fingerprint: tool + ' (sample)' } : {}) }; }
   const userId = device.user_id;
@@ -147,15 +210,20 @@ function raise(device, a) {
     if (cur && cur.status !== 'resolved') {
       last.at = t;
       db.prepare('UPDATE alerts SET count=count+1, updated=? WHERE id=?').run(t, last.id);
+      db.prepare('UPDATE incidents SET updated=? WHERE id=(SELECT incident_id FROM alerts WHERE id=?)').run(t, last.id);
       hub.emit(userId, 'alert_update', { id: last.id, updated: t });
       return last.id;
     }
   }
   const cfg = getSettings(userId);
+  // which program on this device is talking to that address (when the agent could tell)
+  const pp = a.src_ip && st.procByIp && st.procByIp.get(a.src_ip);
+  if (pp && pp.size && !(a.detail && a.detail.procs)) a.detail = { ...(a.detail || {}), procs: [...pp].slice(0, 5) };
   const r = db.prepare('INSERT INTO alerts(user_id,device_id,device_name,type,severity,src_ip,title,detail,status,count,created,updated,demo) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)')
     .run(userId, device.id, device.name, a.type, a.severity, a.src_ip || null, a.title.slice(0, 300), JSON.stringify(a.detail || {}), 'open', 1, t, t, device.virtual ? 1 : 0);
   const id = Number(r.lastInsertRowid);
   st.cooldown.set(key, { at: t, id });
+  attachIncident(userId, device, a, id, t, device.virtual ? 1 : 0);
   if (['critical', 'high'].includes(a.severity)) st.attackUntil = t + 10000;
 
   let action = a.action || null;
@@ -205,6 +273,7 @@ function normalize(raw) {
   const t = {
     pps: clamp(r.pps, 0, 1e8, 0), hostname: str(r.hostname, 100), os: str(r.os, 60), agent_version: str(r.agent_version, 20),
     enforce: !!r.enforce, interval: clamp(r.interval, 1, 60, 2), power: str(r.power, 20),
+    decoy_hits: [], decoy_files: null, isolated: typeof r.isolated === 'string' ? r.isolated.slice(0, 20) : '',
     sources: [], connections: [], listening: [], auth_failures: {}, own_ips: [], enforced: [], syn_recv: {}, scans: {}, ot_hits: {}, anomaly: null,
   };
   for (const s of arr(r.sources, 500)) {
@@ -216,11 +285,13 @@ function normalize(raw) {
   }
   for (const c of arr(r.connections, 3000)) {
     const ip = cleanIp(c && c.ip); if (!ip) continue;
-    t.connections.push({ ip, lport: clamp(c.lport, 0, 65535, 0), state: str(c.state, 16) });
+    t.connections.push({ ip, lport: clamp(c.lport, 0, 65535, 0), state: str(c.state, 16), proc: str(c.proc, 40) });
   }
   for (const l of arr(r.listening, 500)) {
     t.listening.push({ port: clamp(l && l.port, 0, 65535, 0), addr: str(l && l.addr, 45), proc: str(l && l.proc, 40) });
   }
+  for (const h of arr(r.decoy_hits, 50)) { const ip = cleanIp(h && h.ip); if (ip) t.decoy_hits.push({ ip, port: clamp(h.port, 0, 65535, 0) }); }
+  if (r.decoy_files && typeof r.decoy_files === 'object' && Array.isArray(r.decoy_files.changed) && r.decoy_files.changed.length) t.decoy_files = { changed: r.decoy_files.changed.slice(0, 10).map((x) => str(x, 80)), dir: str(r.decoy_files.dir, 120) };
   if (r.auth_failures && typeof r.auth_failures === 'object') {
     for (const [k, v] of Object.entries(r.auth_failures).slice(0, 200)) { const ip = cleanIp(k); if (ip) t.auth_failures[ip] = clamp(v, 0, 1e6, 0); }
   }
@@ -254,6 +325,8 @@ function ingest(device, raw, remoteAddr) {
   const st = stateFor(device);
   const ts = now();
   st.virtual = !!device.virtual;
+  st.procByIp = new Map();
+  for (const c of t.connections) if (c.proc) (st.procByIp.get(c.ip) || st.procByIp.set(c.ip, new Set()).get(c.ip)).add(c.proc);
   if (device.virtual) st.agentIp = null;
   else {
     // keep the last good address; a private proxy hop must not replace a known public one
@@ -424,13 +497,30 @@ function ingest(device, raw, remoteAddr) {
   }
 
   // ---- 4. persist + push live -----------------------------------------------------------
-  db.prepare('INSERT INTO metrics(device_id,ts,pps,conns) VALUES(?,?,?,?)').run(device.id, ts, x, t.connections.length);
+  metricQ.push([device.id, ts, x, t.connections.length]);
+  // decoy traps: a touch on a fake service or a changed decoy file is a near-certain sign of trouble
+  for (const h of t.decoy_hits) {
+    if (ignorable(h.ip)) continue;
+    raise(device, { type: 'decoy_port', severity: isPrivateIp(h.ip) ? 'high' : 'medium', src_ip: h.ip, blockable: true,
+      title: `Decoy trap touched: ${h.ip} connected to the fake service on port ${h.port}`, detail: { ports: [h.port] } });
+  }
+  if (t.decoy_files) {
+    raise(device, { type: 'decoy_file', severity: 'critical', src_ip: null, blockable: false,
+      title: `Ransomware tripwire: ${t.decoy_files.changed.length} decoy file(s) changed or deleted on ${device.name}`,
+      detail: { files: t.decoy_files.changed, dir: t.decoy_files.dir },
+      action: 'Something is changing or encrypting files. Isolate this device now (Devices page), then check what program is running.' });
+  }
+  if (t.isolated && t.isolated !== st.isoState) {
+    st.isoState = t.isolated;
+    db.prepare('UPDATE devices SET iso_state=? WHERE id=?').run(t.isolated, device.id);
+    log(userId, device.id, t.isolated === 'on' ? 'WARN' : 'OK', `${device.name}: network isolation is ${t.isolated}`);
+  }
   hub.emit(userId, 'telemetry', {
     device_id: device.id, ts, pps: Math.round(x), conns: t.connections.length, status: statusOf(st, ts),
     baseline: st.learned ? Math.round(st.mean) : null, threshold: st.thr ? Math.round(st.thr) : null,
     learning: st.learned ? 1 : Math.min(1, st.n / AUTO.WARMUP), power: t.power || null, enforce: t.enforce,
   });
-  return { ok: true, blocks: desiredBlocks(userId, device.id), interval: t.interval };
+  return { ok: true, blocks: desiredBlocks(userId, device.id), interval: t.interval, isolate: !!fresh(device).isolated };
 }
 
 function topSource(t, pps) {
@@ -510,6 +600,12 @@ function deadman() {
 }
 function prune() {
   const t = now();
+  flushMetrics();
+  // 1-minute summaries (kept 30 days) are written for every complete minute older than 5 minutes, before raw rows are dropped after 6 h
+  const upTo = Math.floor((t - 300000) / 60000) * 60000;
+  db.prepare('INSERT OR REPLACE INTO metrics_1m(device_id,b,pps_avg,pps_max,conns_max,n) SELECT device_id, (ts/60000)*60000, AVG(pps), MAX(pps), MAX(conns), COUNT(*) FROM metrics WHERE ts<? GROUP BY device_id, (ts/60000)*60000').run(upTo);
+  db.prepare('DELETE FROM metrics_1m WHERE b<?').run(t - 30 * 86400 * 1000);
+  db.prepare('DELETE FROM incidents WHERE updated<?').run(t - 90 * 86400 * 1000);
   db.prepare('DELETE FROM metrics WHERE ts<?').run(t - 6 * 3600 * 1000);
   db.prepare('DELETE FROM alerts WHERE created<?').run(t - 90 * 86400 * 1000);
   for (const u of db.prepare('SELECT id FROM users').all()) {
@@ -519,7 +615,7 @@ function prune() {
 }
 setInterval(sweep, 10000).unref();
 setInterval(() => { try { deadman(); } catch (e) { console.error('deadman:', e.message); } }, 15000).unref();
-setInterval(prune, 3600000).unref();
+setInterval(prune, 600000).unref();
 
 // Live stats of the autonomous engine, per user (devices play the role of agents).
 function getAgentActivityEngineStats(userId) {
@@ -556,6 +652,7 @@ function aiEngineStatus(userId) {
 }
 
 module.exports = {
+  plainReason, syncIncident, setIncidentStatus, flushMetrics, prune,
   getAgentActivityEngineStats, aiEngineStatus, recalibrateUser, AUTO,
   ingest, ingestEvent, addBlock, removeBlock, protectedReason, desiredBlocks, appliedCount, publicAlert, forgetDevice,
   log, stateFor, statusOf, states, deadman,

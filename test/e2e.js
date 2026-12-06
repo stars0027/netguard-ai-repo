@@ -411,6 +411,73 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   { const ps = await fetch(base + '/install.ps1').then((r) => r.text()); ok(/Get-FileHash/.test(ps) && /NETGUARD_KEY/.test(ps), 'v26: Windows installer checks the agent checksum');
     const sh = await fetch(base + '/agent/netguard_agent.py.sha256').then((r) => r.text()); ok(/^[0-9a-f]{64}  netguard_agent\.py/.test(sh), 'v26: agent checksum is published');
     for (const pg of ['security.html', 'terms.html', 'privacy.html']) ok((await fetch(base + '/' + pg)).status === 200, 'v26: ' + pg + ' is served'); }
+  // ---- v28: process names, incidents, decoys, isolation, block reasons, batched metrics, Telegram, PWA
+  console.log('v28 wave 1');
+  { const IP = '198.51.100.150';
+    await tw25({ pps: 30, connections: [{ ip: IP, lport: 22, state: 'SYN_RECV', proc: 'sshd' }], scans: { [IP]: [21, 22, 23, 25, 80] } });
+    await tw25({ pps: 30, auth_failures: { [IP]: 9 } });
+    const al = (await call('GET', '/api/alerts')).data;
+    ok(al.some((x) => x.src_ip === IP && x.detail && (x.detail.procs || []).includes('sshd')), 'v28: an alert names the program involved');
+    const inc = (await call('GET', '/api/incidents')).data.find((i) => i.src_ip === IP);
+    ok(inc && inc.alerts >= 2 && inc.types.length >= 2 && inc.why, 'v28: alerts from one source are grouped into a single incident with a plain reason');
+    ok((await call('PATCH', '/api/incidents/' + inc.id, { status: 'resolved' })).status === 200 && !(await call('GET', '/api/incidents')).data.some((i) => i.id === inc.id), 'v28: resolving an incident closes it');
+    ok((await call('GET', '/api/alerts')).data.filter((x) => x.src_ip === IP).every((x) => x.status === 'resolved'), 'v28: ...and all of its alerts');
+    await tw25({ pps: 30, decoy_hits: [{ ip: '192.168.77.7', port: 3390 }, { ip: '198.51.100.161', port: 2323 }] });
+    await tw25({ pps: 30, decoy_files: { changed: ['!_Budget_2026.xlsx', '!_Client_List.pdf'], dir: 'C:/Users/x/Documents/!NetGuard_Decoy' } });
+    const al2 = (await call('GET', '/api/alerts')).data;
+    ok(al2.some((x) => x.type === 'decoy_port' && x.src_ip === '192.168.77.7' && x.severity === 'high') && al2.some((x) => x.type === 'decoy_port' && x.src_ip === '198.51.100.161' && x.severity === 'medium'), 'v28: decoy port touches raise alerts (inside the network = high)');
+    ok(al2.some((x) => x.type === 'decoy_file' && x.severity === 'critical'), 'v28: a changed decoy file raises a critical ransomware alert');
+    const da = al2.find((x) => x.type === 'decoy_port' && x.src_ip === '198.51.100.161');
+    ok((await call('POST', '/api/alerts/' + da.id + '/block', {})).status === 200, 'v28: block from an alert works');
+    const bl = (await call('GET', '/api/blocks')).data.blocks.find((b) => b.ip === '198.51.100.161');
+    ok(bl && /fake service/.test(bl.why) && /approved/.test(bl.why), 'v28: every block carries a plain-language reason');
+    ok((await call('DELETE', '/api/blocks/' + bl.id)).status === 200, 'v28: a block can be undone'); }
+  { const iso = await call('POST', `/api/devices/${dw25.device.id}/isolate`, { on: true });
+    ok(iso.status === 200 && iso.data.isolated === true, 'v28: isolation can be switched on');
+    ok((await tw25({ pps: 30 })).data.isolate === true, 'v28: the agent is told to isolate in its next reply');
+    await tw25({ pps: 30, isolated: 'on' });
+    ok((await call('GET', '/api/devices')).data.find((d) => d.id === dw25.device.id).iso_state === 'on', 'v28: the dashboard shows the device as isolated once the agent confirms');
+    await call('POST', `/api/devices/${dw25.device.id}/isolate`, { on: false });
+    ok((await tw25({ pps: 30, isolated: 'off' })).data.isolate === false, 'v28: isolation can be released'); }
+  { const m = (await call('GET', `/api/metrics/${dw25.device.id}?minutes=5`)).data;
+    ok(Array.isArray(m) && m.length > 5, 'v28: queued metric writes are flushed before they are read');
+    const { db: mdb } = require('../server/db.js'), engm2 = require('../server/engine.js');
+    const old = Date.now() - 20 * 60000;
+    for (let i = 0; i < 6; i++) mdb.prepare('INSERT INTO metrics(device_id,ts,pps,conns) VALUES(?,?,?,?)').run(dw25.device.id, old + i * 2000, 100 + i, 3);
+    engm2.prune();
+    const sum = mdb.prepare('SELECT COUNT(*) c FROM metrics_1m WHERE device_id=?').get(dw25.device.id).c;
+    ok(sum >= 1, 'v28: raw metrics are rolled up into 1-minute summaries');
+    ok(Array.isArray((await call('GET', `/api/metrics/${dw25.device.id}?minutes=2000`)).data), 'v28: long ranges are served from the summaries'); }
+  { const realFetch = globalThis.fetch, sent = [];
+    process.env.TELEGRAM_BOT_TOKEN = '123:TESTTOKEN';
+    globalThis.fetch = async (u, o) => {
+      if (String(u).startsWith('https://api.telegram.org/')) {
+        const method = String(u).split('/').pop(); const body = o && o.body ? JSON.parse(o.body) : {};
+        sent.push({ method, body });
+        return { ok: true, status: 200, json: async () => ({ ok: true, result: method === 'getMe' ? { username: 'ng_test_bot' } : true }) };
+      }
+      return realFetch(u, o);
+    };
+    const tg = require('../server/telegram.js');
+    const link = (await call('POST', '/api/telegram/link', {})).data;
+    ok(/^https:\/\/t\.me\/ng_test_bot\?start=[A-Za-z0-9_-]+$/.test(link.link || ''), 'v28: Telegram link is created');
+    const hook = (body, secret) => realFetch(base + '/api/telegram/webhook', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-telegram-bot-api-secret-token': secret }, body: JSON.stringify(body) });
+    ok((await hook({}, 'wrong')).status === 403, 'v28: Telegram webhook rejects a wrong secret');
+    ok((await hook({ message: { text: '/start ' + link.code, chat: { id: 777 } } }, tg.secret())).status === 200 && (await call('GET', '/api/telegram')).data.linked === true, 'v28: the chat links with the one-time code');
+    ok((await hook({ message: { text: '/start ' + link.code, chat: { id: 888 } } }, tg.secret())).status === 200 && !require('../server/db.js').db.prepare("SELECT 1 FROM tg_links WHERE chat_id='888'").get(), 'v28: a link code works only once');
+    await tw25({ pps: 30, decoy_hits: [{ ip: '192.168.88.8', port: 5901 }] });
+    await sleep(300);
+    const msg = sent.find((x) => x.method === 'sendMessage' && x.body.chat_id === '777' && x.body.reply_markup);
+    ok(msg && JSON.stringify(msg.body.reply_markup).includes('Block 192.168.88.8'), 'v28: a high alert is sent to Telegram with Block / Ignore buttons');
+    const cb = msg.body.reply_markup.inline_keyboard[0][0].callback_data;
+    await hook({ callback_query: { id: 'q1', data: cb, message: { chat: { id: 777 } } } }, tg.secret());
+    ok((await call('GET', '/api/blocks')).data.blocks.some((b) => b.ip === '192.168.88.8'), 'v28: pressing Block in Telegram blocks the address');
+    await hook({ callback_query: { id: 'q2', data: cb, message: { chat: { id: 999 } } } }, tg.secret());
+    ok(sent.filter((x) => x.method === 'answerCallbackQuery').pop().body.text === 'Not allowed', 'v28: an unlinked chat cannot press the buttons');
+    globalThis.fetch = realFetch; delete process.env.TELEGRAM_BOT_TOKEN; }
+  { const mf = await fetch(base + '/manifest.webmanifest').then((r) => r.json()).catch(() => ({}));
+    ok(mf.display === 'standalone' && (mf.icons || []).length >= 2, 'v28: the site has an app manifest');
+    ok((await fetch(base + '/sw.js')).status === 200 && (await fetch(base + '/icon-192.png')).status === 200, 'v28: service worker and icons are served'); }
   // ---- 4. OT ports, anomaly, dead-man
   await t2({ pps: 120, connections: [{ ip: '45.33.32.160', lport: 502, state: 'ESTABLISHED' }] });
   let alr = await call('GET', '/api/alerts'); if (!Array.isArray(alr.data)) console.log('ALERTS?', alr.status, JSON.stringify(alr.data)); let al = alr.data;

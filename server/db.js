@@ -142,6 +142,26 @@ if (!db.prepare('SELECT 1 FROM migrations WHERE name=?').get('v23_false_alerts')
 addCol("ALTER TABLE devices ADD COLUMN mode TEXT NOT NULL DEFAULT 'live'");
 // v25: learned baseline + agent public IP survive server restarts
 addCol('ALTER TABLE canaries ADD COLUMN auto_block INTEGER NOT NULL DEFAULT 0');
+// v28: incidents, isolation, plain-language block reasons, Telegram links, 1-minute metric summaries
+db.exec(`CREATE TABLE IF NOT EXISTS incidents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  key TEXT NOT NULL, src_ip TEXT, device_id INTEGER, device_name TEXT,
+  title TEXT NOT NULL, severity TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open',
+  alerts INTEGER NOT NULL DEFAULT 1, types TEXT NOT NULL DEFAULT '[]',
+  created INTEGER NOT NULL, updated INTEGER NOT NULL, demo INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS incidents_user ON incidents(user_id, status, updated);
+CREATE TABLE IF NOT EXISTS tg_links (chat_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE, created INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS metrics_1m (
+  device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  b INTEGER NOT NULL, pps_avg REAL NOT NULL, pps_max REAL NOT NULL, conns_max INTEGER NOT NULL DEFAULT 0, n INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY (device_id, b)
+);`);
+addCol('ALTER TABLE alerts ADD COLUMN incident_id INTEGER');
+addCol('ALTER TABLE blocks ADD COLUMN why TEXT');
+addCol('ALTER TABLE devices ADD COLUMN isolated INTEGER NOT NULL DEFAULT 0');
+addCol('ALTER TABLE devices ADD COLUMN iso_state TEXT');
 addCol('ALTER TABLE devices ADD COLUMN agent_ip TEXT');
 addCol('ALTER TABLE devices ADD COLUMN base_n INTEGER NOT NULL DEFAULT 0');
 addCol('ALTER TABLE devices ADD COLUMN base_mean REAL NOT NULL DEFAULT 0');

@@ -163,3 +163,12 @@ Port-scan false positives fixed (only service ports and pure SYNs count; outboun
 - **Backups:** daily `VACUUM INTO` copy in `DATA_DIR/backups`, newest 7 kept (`NG_BACKUP=0` turns it off). Use a persistent disk (`render.yaml` already declares one; needs a paid plan).
 - **Installers:** Linux `curl -fsSL https://HOST/install.sh | sudo NETGUARD_KEY=ng_xxx bash`; Windows (Administrator PowerShell) `$env:NETGUARD_KEY='ng_xxx'; irm https://HOST/install.ps1 | iex`. Both verify the agent against `/agent/netguard_agent.py.sha256` before installing.
 - Pages: `/security.html`, `/terms.html`, `/privacy.html`. Set `PUBLIC_URL` to your real domain so installers point at it.
+
+## v28 – Wave 1
+- Process attribution: agent reports the program behind each connection; alerts and forensics show it.
+- Incidents: alerts from one source IP/device within 30 min are grouped into one incident (Dashboard).
+- Decoys: bait files in Documents/!NetGuard_Decoy + fake ports 2323/3390/5901 (`--no-decoys`, `--decoy-ports`, `--decoy-dir`).
+- 1-click host isolation per device (agent needs `--enforce`, admin/root; auto-releases after 30 min without server contact).
+- Telegram alerts with Block/Ignore buttons (set `TELEGRAM_BOT_TOKEN` + `PUBLIC_URL`, link in Settings); PWA install.
+- Calm Mode banner, plain-language reason + undo on every block.
+- Batched metric writes and 1-minute summaries (30 days) keep SQLite fast.

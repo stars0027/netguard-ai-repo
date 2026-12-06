@@ -50,5 +50,7 @@ async function maybeSend(row, device) {
   return true;
 }
 // fire and forget: a mail problem must never slow down or break detection
-const notify = (row, device) => { maybeSend(row, device).catch((e) => console.error('alert mail failed:', e.message)); };
+const notify = (row, device) => {
+  try { require('./telegram').notify(row, device); } catch (e) { console.error('telegram notify:', e.message); }
+  maybeSend(row, device).catch((e) => console.error('alert mail failed:', e.message)); };
 module.exports = { notify, maybeSend };

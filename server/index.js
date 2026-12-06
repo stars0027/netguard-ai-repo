@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 const { db, DATA_DIR } = require('./db');
+const telegram = require('./telegram');
 const auth = require('./auth');
 const hub = require('./hub');
 const engine = require('./engine');
@@ -20,7 +21,7 @@ const SECURE = process.env.COOKIE_SECURE === '1' || process.env.NODE_ENV === 'pr
 const TRUST_PROXY = process.env.TRUST_PROXY === '1' || !!process.env.RENDER;
 const ALLOW_SIGNUP = process.env.ALLOW_SIGNUP !== '0';
 
-const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.png': 'image/png', '.ico': 'image/x-icon', '.json': 'application/json', '.py': 'text/x-python; charset=utf-8' };
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml', '.webmanifest': 'application/manifest+json', '.png': 'image/png', '.ico': 'image/x-icon', '.json': 'application/json', '.py': 'text/x-python; charset=utf-8' };
 
 const HEADERS = {
   'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; media-src 'self' blob: data:; img-src 'self' data: https://*.arcgisonline.com https://tile.openstreetmap.org; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
@@ -79,7 +80,7 @@ const publicDevice = (d) => {
   const st = engine.states.get(d.id);
   return {
     id: d.id, name: d.name, virtual: !!d.virtual, hostname: d.hostname, os: d.os, agent_version: d.agent_version,
-    enforce: !!d.enforce, mode: d.virtual ? 'demo' : (d.mode || 'live'), status: d.status, last_seen: d.last_seen, key_prefix: d.virtual ? null : d.key_prefix, created: d.created,
+    enforce: !!d.enforce, isolated: !!d.isolated, iso_state: d.iso_state || null, mode: d.virtual ? 'demo' : (d.mode || 'live'), status: d.status, last_seen: d.last_seen, key_prefix: d.virtual ? null : d.key_prefix, created: d.created,
     live: st ? { pps: Math.round(st.lastPps), baseline: st.learned ? Math.round(st.mean) : null, state: engine.statusOf(st) } : null,
   };
 };
@@ -428,7 +429,12 @@ route('DELETE', '/api/devices/:id', 'user', async (req, res, ctx) => {
 
 route('GET', '/api/metrics/:id', 'user', async (req, res, ctx) => {
   const d = userDevice(ctx.user, ctx.params.id);
-  const mins = clamp(ctx.query.get('minutes'), 1, 360, 5);
+  const mins = clamp(ctx.query.get('minutes'), 1, 43200, 5);
+  engine.flushMetrics();
+  if (mins > 360) { // long ranges come from the 1-minute summaries, thinned to about 600 points
+    const step = Math.max(1, Math.ceil(mins / 600)) * 60000;
+    return send(res, 200, db.prepare('SELECT (b/?)*? AS ts, ROUND(AVG(pps_avg),1) AS pps FROM metrics_1m WHERE device_id=? AND b>? GROUP BY 1 ORDER BY 1').all(step, step, d.id, now() - mins * 60000));
+  }
   send(res, 200, db.prepare('SELECT ts,pps FROM metrics WHERE device_id=? AND ts>? ORDER BY ts DESC LIMIT 900').all(d.id, now() - mins * 60000).reverse());
 });
 
@@ -447,6 +453,7 @@ route('PATCH', '/api/alerts/:id', 'user', async (req, res, ctx) => {
   if (!['open', 'ack', 'resolved'].includes(ctx.body.status)) throw bad('Invalid status');
   const r = db.prepare('UPDATE alerts SET status=? WHERE id=? AND user_id=?').run(ctx.body.status, Number(ctx.params.id), ctx.user.id);
   if (!r.changes) throw bad('Alert not found', 404);
+  engine.syncIncident(Number(ctx.params.id));
   hub.emit(ctx.user.id, 'alert_status', { id: Number(ctx.params.id), status: ctx.body.status });
   send(res, 200, { ok: true });
 });
@@ -984,6 +991,48 @@ route('POST', '/api/agent/event', 'agent', async (req, res, ctx) => {
   send(res, 200, engine.ingestEvent(ctx.device, ctx.body));
 });
 
+// ------------------------------------------------------------------ incidents, host isolation, Telegram
+route('GET', '/api/incidents', 'user', async (req, res, ctx) => {
+  const status = ctx.query.get('status') === 'resolved' ? 'resolved' : 'open';
+  const demo = ctx.user.read_only || ctx.query.get('demo') === '1' ? 1 : 0;
+  const rows = db.prepare('SELECT * FROM incidents WHERE user_id=? AND demo=? AND status=? ORDER BY updated DESC LIMIT 50').all(ctx.user.id, demo, status);
+  const sevRank = { critical: 0, high: 1, medium: 2, low: 3, info: 4 };
+  rows.sort((a, b) => (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9) || b.updated - a.updated);
+  send(res, 200, rows.map((i) => {
+    const als = db.prepare('SELECT id,type,severity,title,count,status,created,detail FROM alerts WHERE incident_id=? ORDER BY id').all(i.id);
+    const first = als[0];
+    let procs = []; for (const x of als) { try { procs = procs.concat((JSON.parse(x.detail || '{}').procs) || []); } catch { /* ignore */ } }
+    return { id: i.id, title: i.title, severity: i.severity, status: i.status, src_ip: i.src_ip, device_id: i.device_id, device_name: i.device_name, alerts: i.alerts, types: JSON.parse(i.types || '[]'),
+      created: i.created, updated: i.updated, why: first ? engine.plainReason(first.type) : '', procs: [...new Set(procs)].slice(0, 5), first_alert_id: first ? first.id : null,
+      items: als.map((x) => ({ id: x.id, type: x.type, severity: x.severity, title: x.title, count: x.count, status: x.status, created: x.created })) };
+  }));
+});
+route('PATCH', '/api/incidents/:id', 'user', async (req, res, ctx) => {
+  if (!['open', 'resolved'].includes(ctx.body.status)) throw bad('Invalid status');
+  if (!engine.setIncidentStatus(ctx.user.id, Number(ctx.params.id), ctx.body.status)) throw bad('Incident not found', 404);
+  send(res, 200, { ok: true });
+});
+route('POST', '/api/devices/:id/isolate', 'user', async (req, res, ctx) => {
+  const d = userDevice(ctx.user, ctx.params.id);
+  if (d.virtual) throw bad('This is a demo device. Isolation only works on real devices.', 409);
+  const on = ctx.body.on === true ? 1 : 0;
+  db.prepare('UPDATE devices SET isolated=? WHERE id=?').run(on, d.id);
+  engine.log(ctx.user.id, d.id, on ? 'WARN' : 'OK', on ? `${d.name}: network isolation requested (only NetGuard stays reachable)` : `${d.name}: network isolation released`);
+  hub.emit(ctx.user.id, 'device', { id: d.id });
+  send(res, 200, { ok: true, isolated: !!on, needs_enforce: !d.enforce, note: d.enforce ? null : 'This agent is running in monitor-only mode. Restart it with --enforce so it is allowed to isolate the device.' });
+});
+route('GET', '/api/telegram', 'user', async (req, res, ctx) => send(res, 200, { configured: telegram.ready(), linked: telegram.linked(ctx.user.id) }));
+route('POST', '/api/telegram/link', 'user', async (req, res, ctx) => {
+  if (!telegram.ready()) throw bad('Telegram is not set up on this server yet (the site owner must set TELEGRAM_BOT_TOKEN).', 503);
+  try { send(res, 200, await telegram.newLink(ctx.user.id)); } catch (e) { throw bad('Could not reach Telegram: ' + e.message, 502); }
+});
+route('DELETE', '/api/telegram', 'user', async (req, res, ctx) => { telegram.unlink(ctx.user.id); send(res, 200, { ok: true }); });
+route('POST', '/api/telegram/webhook', 'hook', async (req, res, ctx) => {
+  if (!telegram.ready() || req.headers['x-telegram-bot-api-secret-token'] !== telegram.secret()) throw bad('Forbidden', 403);
+  try { await telegram.handleUpdate(ctx.body || {}); } catch (e) { console.error('telegram update failed:', e.message); }
+  send(res, 200, { ok: true });
+});
+
 route('GET', '/api/audit', 'user', async (req, res, ctx) => {
   const n = Math.min(500, Math.max(1, Number(ctx.query.get('limit')) || 100));
   send(res, 200, db.prepare('SELECT id,ts,ip,action,detail FROM audit WHERE user_id=? ORDER BY id DESC LIMIT ?').all(ctx.user.id, n));
@@ -1165,6 +1214,8 @@ function lanAddresses() {
   return Object.values(os.networkInterfaces()).flat().filter((i) => i && i.family === 'IPv4' && !i.internal).map((i) => i.address);
 }
 
+
+setTimeout(() => telegram.register(process.env.PUBLIC_URL), 4000).unref();
 
 // ------------------------------------------------------------------ automatic database backups (daily, newest 7 kept, next to the database)
 function backupDb() {

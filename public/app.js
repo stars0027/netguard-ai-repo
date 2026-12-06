@@ -147,6 +147,7 @@
       if (current.refresh) current.refresh();
       updateNavBadge();
     });
+    es.addEventListener('incident', () => { current.calm && current.calm(); });
     for (const ev of ['alert_update', 'alert_status', 'block', 'unblock', 'device']) {
       es.addEventListener(ev, () => { if (ev.startsWith('alert')) { loadAlerts().then(() => { current.refresh && current.refresh(); }); refreshStats(); } else { if (ev === 'device') loadDevices(); refreshStats(); loadInsights(); current.refresh && current.refresh(); } });
     }
@@ -156,7 +157,7 @@
   async function loadAlerts() { try { S.alerts = await api('GET', '/api/alerts?limit=200'); S.alertsState = 'ok'; } catch { S.alertsState = 'error'; } }
   async function loadDemo() { try { [S.demoAlerts, S.demoLogs] = await Promise.all([api('GET', '/api/alerts?demo=1&limit=30'), api('GET', '/api/logs?demo=1&limit=40')]); } catch { /* demo panel just stays empty */ } }
   async function loadInsights() { try { S.ins = await api('GET', '/api/insights'); if (current.insights) current.insights(); } catch { /* ignore */ } }
-  const TYPE_LABEL = { flood: 'Traffic flood', port_scan: 'Port scan', brute_force: 'Brute force', conn_flood: 'Connection flood', syn_flood: 'SYN flood', exposed_port: 'Exposed service', exposed_service: 'Exposed service', physical_anomaly: 'Physical event', traffic_drop: 'Traffic drop', device_offline: 'Device offline', canary: 'Canary trap', ot_probe: 'Industrial PLC probe', anomaly: 'Statistical anomaly', heartbeat_lost: 'Agent heartbeat lost' };
+  const TYPE_LABEL = { decoy_port: 'Decoy trap touched', decoy_file: 'Ransomware tripwire', flood: 'Traffic flood', port_scan: 'Port scan', brute_force: 'Brute force', conn_flood: 'Connection flood', syn_flood: 'SYN flood', exposed_port: 'Exposed service', exposed_service: 'Exposed service', physical_anomaly: 'Physical event', traffic_drop: 'Traffic drop', device_offline: 'Device offline', canary: 'Canary trap', ot_probe: 'Industrial PLC probe', anomaly: 'Statistical anomaly', heartbeat_lost: 'Agent heartbeat lost' };
   const typeLabel = (t) => TYPE_LABEL[t] || String(t).replace(/_/g, ' ');
   // sound + browser notification when something serious happens (opt-in, remembered per browser)
   const soundOn = () => { try { return localStorage.getItem('ng_sound') === '1'; } catch { return false; } };
@@ -540,6 +541,7 @@
     const fx = attackFacts(a);
     const whyBox = el('div', {}, row('Attack type', typeLabel(a.type)), row('Evidence', a.title),
       row('Targeted ports', fx.ports.length ? `${fx.ports.length} port${fx.ports.length === 1 ? '' : 's'}: ${fx.ports.join(', ')}` : null), row('Peak packet rate', peak != null ? Number(peak).toLocaleString() + ' pkt/s' : null),
+      row('Program on this device', d.procs && d.procs.length ? d.procs.join(', ') : null), row('Bait files changed', d.files && d.files.length ? d.files.join(', ') : null),
       row('Scanner tool', d.fingerprint || 'Not collected (the agent does not identify attack tools)'), row('Action taken', a.action));
     if (a.src_ip) getGeo(a.src_ip, !!a.demo || !!(S.me && S.me.sandbox)).then((g) => {
       if (!g) return;
@@ -782,8 +784,41 @@
       el('section', { class: 'panel pad' }, el('div', { class: 'head' }, el('h2', {}, 'Last 24 hours'), el('span', { class: 'meta legend' }, el('i', { class: 'sw crit' }), 'critical', el('i', { class: 'sw amb' }), 'high', el('i', { class: 'sw lav' }), 'other')), el('div', { class: 'tlbox' }, tl),
         el('div', { class: 'head', style: 'margin-top:14px' }, el('h2', {}, 'Attack types · 7 days')), typesBox),
       el('section', { class: 'panel pad' }, el('div', { class: 'head' }, el('h2', {}, 'Top attackers'), el('span', { class: 'meta' }, '7 days')), atkBox));
+    // ---- calm mode: one line that says whether anything needs you; incidents group related alerts per attacker
+    const calm = el('section', { class: 'panel pad', id: 'calm' }), incList = el('div', { style: 'display:grid;gap:10px;margin-top:12px' });
+    let calmOpen = false, calmAt = 0;
+    const sandbox = () => !!(S.me && S.me.sandbox);
+    function incCard(i) {
+      const acts = [];
+      if (i.src_ip && i.first_alert_id) acts.push(el('button', { class: 'btn sm primary', onclick: async () => { try { await api('POST', `/api/alerts/${i.first_alert_id}/block`, {}); toast(`Blocked ${i.src_ip}. You can undo it on the Blocks page.`); paintCalm(); } catch (e) { toast(e.message, true); } } }, `Block ${i.src_ip}`));
+      if (i.device_id && !sandbox()) acts.push(el('button', { class: 'btn sm', onclick: async () => { if (!confirm(`Isolate ${i.device_name}? It loses all network access except to NetGuard until you release it on the Devices page.`)) return; try { const r = await api('POST', `/api/devices/${i.device_id}/isolate`, { on: true }); toast(r.note || 'Isolation requested'); } catch (e) { toast(e.message, true); } } }, 'Isolate device'));
+      const a0 = (S.alerts || []).find((x) => x.id === i.first_alert_id);
+      if (a0) acts.push(el('button', { class: 'btn sm', onclick: () => openForensics(a0) }, 'Details'));
+      acts.push(el('button', { class: 'btn sm', onclick: async () => { try { await api('PATCH', `/api/incidents/${i.id}`, { status: 'resolved' }); paintCalm(); loadAlerts && loadAlerts(); } catch (e) { toast(e.message, true); } } }, 'Resolve'));
+      return el('div', { class: 'panel pad', style: 'background:var(--bg)' },
+        el('div', { class: 'head' }, el('b', {}, i.title), el('span', { class: 'sev ' + i.severity }, i.severity)),
+        el('p', { class: 'muted small', style: 'margin:4px 0' }, i.why),
+        el('p', { class: 'small', style: 'margin:4px 0' }, `${i.alerts} alert${i.alerts === 1 ? '' : 's'} · ${i.device_name}` + (i.procs.length ? ` · program: ${i.procs.join(', ')}` : '') + ` · last ${ago(i.updated)}`),
+        el('div', { class: 'inline' }, acts));
+    }
+    async function paintCalm() {
+      let inc; try { inc = await api('GET', '/api/incidents'); } catch { return; }
+      calmAt = Date.now();
+      const n = inc.length, hot = inc.some((i) => i.severity === 'critical' || i.severity === 'high');
+      calm.style.borderLeft = '6px solid ' + (n ? (hot ? 'var(--crit)' : 'var(--warn)') : 'var(--ok)');
+      incList.replaceChildren(...inc.map(incCard));
+      calm.replaceChildren(...[
+        el('div', { class: 'head', style: 'align-items:center' },
+          el('h2', { 'data-tone': n ? (hot ? 'crit' : 'warn') : 'ok' }, n ? `${n} incident${n === 1 ? '' : 's'} need${n === 1 ? 's' : ''} attention` : '✔ All clear'),
+          n ? el('button', { class: 'btn sm', onclick: () => { calmOpen = !calmOpen; paintCalm(); } }, calmOpen ? 'Hide' : 'Show') : null),
+        el('p', { class: 'muted small', style: 'margin:4px 0 0' }, n ? 'Related alerts are grouped per attacker, so you see one card per problem.' : 'Nothing needs you. NetGuard is watching and will tell you the moment something does.'),
+        n && calmOpen ? incList : null].filter(Boolean));
+    }
+    current.calm = paintCalm;
+    paintCalm();
+    const tickBefore = current.tick; current.tick = () => { if (Date.now() - calmAt > 8000) paintCalm(); tickBefore(); };
     return el('section', { class: 'view grid' },
-      loadingBox, prot.node, statsNote, empty, banner, kpis,
+      calm, loadingBox, prot.node, statsNote, empty, banner, kpis,
       chartRow, radarRow, insightsRow,
       el('p', { class: 'foot' }, 'Dashed line = anomaly threshold learned from this device\'s own normal traffic'));
   }
@@ -822,7 +857,7 @@
         return el('div', { class: 'devrow' },
           el('div', {}, el('div', { class: 'n' }, el('i', { class: 'led ' + (d.status === 'online' ? 'on' : d.status === 'offline' ? 'off' : 'wait') }), d.name, d.virtual ? demoTag('Demo · simulated') : null),
             el('div', { class: 'muted mono' }, `${d.hostname || 'waiting for agent'} · ${d.os || ''}`)),
-          el('div', {}, el('div', { class: 'k' }, 'Status'), d.status + (d.virtual ? '' : d.mode === 'monitor' ? ' · monitor-only (dry run)' : d.enforce ? ' · live blocking' : d.status === 'online' ? ' · agent monitor-only' : '')),
+          el('div', {}, el('div', { class: 'k' }, 'Status'), d.status + (d.iso_state === 'on' ? ' · ISOLATED (only NetGuard reachable)' : d.isolated ? ' · isolating…' : '') + (d.virtual ? '' : d.mode === 'monitor' ? ' · monitor-only (dry run)' : d.enforce ? ' · live blocking' : d.status === 'online' ? ' · agent monitor-only' : '')),
           el('div', {}, el('div', { class: 'k' }, 'Traffic'), live.pps != null ? live.pps.toLocaleString() + ' pkt/s' : '—'),
           el('div', {}, el('div', { class: 'k' }, 'Last seen'), ago(d.last_seen)),
           el('div', { class: 'inline' }, [
@@ -831,6 +866,11 @@
               if (toLive && !confirm(`Turn on LIVE blocking for ${d.name}?\n\nNetGuard will block attacker IPs in this device's firewall (only if its agent runs with --enforce). Your own devices, gateway and allowlist are never blocked. You can switch back any time.`)) return;
               try { await api('PATCH', `/api/devices/${d.id}/mode`, toLive ? { mode: 'live', confirm: true } : { mode: 'monitor' }); await loadDevices(); await refreshStats(); paint(); toast(toLive ? 'Live blocking on' : 'Back to monitor-only'); } catch (e) { toast(e.message, true); }
             } }, d.mode === 'monitor' ? 'Enable live blocking' : 'Back to monitor-only'),
+            d.virtual ? null : el('button', { class: 'btn sm' + (d.isolated ? ' danger' : ''), onclick: async () => {
+              const on = !d.isolated;
+              if (on && !confirm(`Isolate ${d.name}?\n\nIt will lose ALL network access except to NetGuard (and DNS), so a compromised machine cannot spread or leak data. Release it here at any time. Needs the agent running with --enforce.`)) return;
+              try { const r = await api('POST', `/api/devices/${d.id}/isolate`, { on }); await loadDevices(); paint(); toast(r.note || (on ? 'Isolation requested. It applies within a few seconds.' : 'Isolation released')); } catch (e) { toast(e.message, true); }
+            } }, d.isolated ? 'Release isolation' : 'Isolate device'),
             d.virtual ? null : el('button', { class: 'btn sm', onclick: () => keyArea.replaceChildren(installBox(null, false)) }, 'Install commands'),
             d.virtual ? null : el('button', { class: 'btn sm', onclick: async () => { const n = prompt('New name for this device', d.name); if (n == null || !n.trim()) return; try { await api('PATCH', `/api/devices/${d.id}`, { name: n }); await loadDevices(); paint(); toast('Renamed'); } catch (e) { toast(e.message, true); } } }, 'Rename'),
             el('button', { class: 'btn sm', onclick: async () => { if (!confirm('Rotate the API key? The agent stops working until you update it.')) return; const r = await api('POST', `/api/devices/${d.id}/rotate-key`, {}); keyArea.replaceChildren(installBox(r.api_key)); } }, 'New key'),
@@ -891,9 +931,9 @@
       const [b, a] = await Promise.all([api('GET', '/api/blocks'), api('GET', '/api/allowlist')]);
       info.textContent = `${b.enforcing_devices} device${b.enforcing_devices === 1 ? '' : 's'} currently enforcing blocks in their firewall. Devices in monitor-only (dry run) mode raise alerts but do not block. This list shows real blocks only.`;
       blocksBody.replaceChildren(...(b.blocks.length ? b.blocks.map((x) => el('tr', {},
-        el('td', { class: 'mono' }, x.ip), el('td', {}, x.reason), el('td', {}, x.source), el('td', {}, x.applied + ' / ' + b.enforcing_devices),
+        el('td', { class: 'mono' }, x.ip), el('td', {}, x.reason, x.why ? el('div', { class: 'muted small' }, 'Why: ' + x.why) : null), el('td', {}, x.source), el('td', {}, x.applied + ' / ' + b.enforcing_devices),
         el('td', {}, fmtDT(x.created)), el('td', {}, left(x.expires)),
-        el('td', {}, el('button', { class: 'btn sm', onclick: async () => { await api('DELETE', `/api/blocks/${x.id}`); paint(); } }, 'Unblock')))) : [el('tr', {}, el('td', { colspan: 7, class: 'empty' }, 'Nothing blocked right now.'))]));
+        el('td', {}, el('button', { class: 'btn sm', onclick: async () => { await api('DELETE', `/api/blocks/${x.id}`); paint(); toast('Undone: ' + x.ip + ' is no longer blocked'); } }, 'Undo block')))) : [el('tr', {}, el('td', { colspan: 7, class: 'empty' }, 'Nothing blocked right now.'))]));
       allowBody.replaceChildren(...(a.length ? a.map((x) => el('tr', {}, el('td', { class: 'mono' }, x.ip), el('td', {}, x.note || ''),
         el('td', {}, el('button', { class: 'btn sm', onclick: async () => { await api('DELETE', `/api/allowlist/${x.id}`); paint(); } }, 'Remove')))) : [el('tr', {}, el('td', { colspan: 3, class: 'empty' }, 'Allowlist is empty.'))]));
     }
@@ -958,6 +998,16 @@
     const cur = el('input', { type: 'password', autocomplete: 'current-password' }), nw = el('input', { type: 'password', autocomplete: 'new-password', minlength: 8 });
     pwForm.append(el('label', {}, 'Current password', cur), el('label', {}, 'New password', nw), pmsg, el('button', { class: 'btn', type: 'submit' }, 'Change password'));
     pwForm.onsubmit = async (e) => { e.preventDefault(); pmsg.textContent = ''; try { await api('POST', '/api/auth/password', { current: cur.value, password: nw.value }); cur.value = nw.value = ''; toast('Password changed'); } catch (x) { pmsg.textContent = x.message; } };
+    const tgBox = el('div', {});
+    async function paintTg() {
+      let s; try { s = await api('GET', '/api/telegram'); } catch { return; }
+      if (!s.configured) { tgBox.replaceChildren(el('p', { class: 'muted small' }, 'Telegram is not switched on for this server yet. The site owner must add a bot token (TELEGRAM_BOT_TOKEN).')); return; }
+      if (s.linked) { tgBox.replaceChildren(el('p', { 'data-tone': 'ok' }, '✔ Telegram is connected.'), el('button', { class: 'btn sm', onclick: async () => { await api('DELETE', '/api/telegram'); paintTg(); } }, 'Disconnect')); return; }
+      tgBox.replaceChildren(el('button', { class: 'btn', onclick: async () => {
+        try { const r = await api('POST', '/api/telegram/link', {}); tgBox.replaceChildren(el('p', { class: 'muted small' }, 'Open the link in Telegram and press Start (valid for 10 minutes).'), el('div', { class: 'inline' }, el('a', { class: 'btn primary', href: r.link, target: '_blank', rel: 'noopener' }, 'Open Telegram'), el('button', { class: 'btn sm', onclick: paintTg }, 'I pressed Start'))); } catch (e) { toast(e.message, true); }
+      } }, 'Connect Telegram'));
+    }
+    setTimeout(paintTg, 0);
     // v24: autonomous Welford + EMA engine card (replaces the manual threshold inputs)
     const mv = (id, label) => el('div', { class: 'stat' }, el('div', { class: 'muted small' }, label), el('b', { id, style: 'display:block;font-size:1.15rem;color:var(--yellow,#ffd400)' }, '…'));
     const bar = el('div', { id: 'ai-eng-progress', style: 'height:100%;width:0%;background:linear-gradient(90deg,#8b5cf6,#ffd400);transition:width .5s' });
@@ -988,6 +1038,8 @@
     current = { refresh: null, tick: null };
     return el('section', { class: 'view grid' },
       eng,
+      el('div', { class: 'panel pad' }, el('div', { class: 'head' }, el('h2', {}, 'Telegram alerts')),
+        el('p', { class: 'muted small' }, 'Get high and critical alerts instantly on your phone, with Block and Ignore buttons right inside the chat.'), tgBox),
       el('div', { class: 'panel pad' }, el('div', { class: 'head' }, el('h2', {}, 'Audit log')),
         el('p', { class: 'muted small' }, 'Every change made in your account (sign-ins, settings, devices, blocks) is recorded with the time and address. Kept 400 days.'),
         el('a', { class: 'btn', href: '/api/audit.csv', download: 'netguard-audit.csv' }, 'Download audit log (CSV)')),
@@ -1472,5 +1524,6 @@
   window.addEventListener('hashchange', route);
   setInterval(() => { if (current.tick && S.me) current.tick(); }, 5000);
   setInterval(() => { if (current.insights && S.me) loadInsights(); }, 15000);
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => { /* installing as an app is optional */ });
   boot();
 })();

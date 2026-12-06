@@ -12,7 +12,7 @@ Needs: Python 3.8+ and psutil  (pip install psutil).  Enforcement needs root / A
 Safe by default: without --enforce the agent only monitors and never touches your firewall.
 """
 import argparse, collections, ipaddress, json, os, platform, re, shutil, signal, socket, struct
-import subprocess, sys, threading, time, urllib.error, urllib.request
+import hashlib, select, subprocess, sys, tempfile, threading, time, urllib.error, urllib.request
 from urllib.parse import urlparse
 
 try:
@@ -20,7 +20,7 @@ try:
 except ImportError:
     sys.exit("psutil is required:  pip install psutil")
 
-VERSION = "2.1"
+VERSION = "2.2"
 CHAIN = "NETGUARD"
 RULE_PREFIX = "NetGuard Block "
 SYSTEM = platform.system()
@@ -116,6 +116,24 @@ class ScanTracker:
         return out
 
 
+_PN, _PN_T = {}, [0.0]
+
+
+def pname(pid):
+    """Program name behind a connection (cached for a minute; PIDs get reused)."""
+    if not pid:
+        return ""
+    if time.time() - _PN_T[0] > 60 or len(_PN) > 3000:
+        _PN.clear()
+        _PN_T[0] = time.time()
+    if pid not in _PN:
+        try:
+            _PN[pid] = psutil.Process(pid).name()[:40]
+        except Exception:
+            _PN[pid] = ""
+    return _PN[pid]
+
+
 def sockets(trusted, scans=None):
     """Returns (connections, listening, syn_recv_per_ip). Trusted peers and the user's own
     outbound web traffic (ESTABLISHED to remote port 80/443) are excluded, so streaming and
@@ -126,13 +144,7 @@ def sockets(trusted, scans=None):
         listen_ports = {c.laddr.port for c in psutil.net_connections(kind="inet") if c.status == "LISTEN" and c.laddr}
         for c in psutil.net_connections(kind="inet"):
             if c.status == "LISTEN" and c.laddr:
-                proc = ""
-                if c.pid:
-                    try:
-                        proc = psutil.Process(c.pid).name()
-                    except Exception:
-                        pass
-                listening.append({"port": c.laddr.port, "addr": c.laddr.ip, "proc": proc})
+                listening.append({"port": c.laddr.port, "addr": c.laddr.ip, "proc": pname(c.pid)})
             elif c.raddr and c.laddr:
                 ip = valid_ip(c.raddr.ip)
                 if not ip or ip in trusted or ipaddress.ip_address(ip).is_loopback:
@@ -145,7 +157,7 @@ def sockets(trusted, scans=None):
                 # ports >= 49152 are Windows/Linux dynamic ports (RPC etc.): touching them is normal traffic, not scanning
                 if scans is not None and c.status in PROBE_STATES and (c.status == "SYN_RECV" or (c.laddr.port in listen_ports and c.laddr.port < 49152)):
                     scans.add(ip, c.laddr.port, now)
-                conns.append({"ip": ip, "lport": c.laddr.port, "state": c.status})
+                conns.append({"ip": ip, "lport": c.laddr.port, "state": c.status, "proc": pname(c.pid)})
     except (psutil.AccessDenied, PermissionError):
         pass
     return conns[:3000], listening[:500], dict(syn)
@@ -463,6 +475,174 @@ class Firewall:
                     self._run(b, "-X", CHAIN)
 
 
+# ----------------------------------------------------------------------------- decoys (tripwires)
+DECOY_PORTS = (2323, 3390, 5901)  # fake telnet / RDP / VNC: nothing real should ever connect to these
+DECOY_NAMES = ("!_Passwords_Backup.docx", "!_Budget_2026.xlsx", "!_Client_List.pdf")
+DECOY_BODY = (b"NetGuard AI decoy file. Do not open, edit, rename or delete.\n"
+              b"If this file changes, a program on this computer is modifying files (possibly ransomware).\n") * 6
+
+
+class DecoyPorts(threading.Thread):
+    """Fake services. Accepts a connection, records who it was and hangs up. Never sends or reads data."""
+
+    def __init__(self, ports, trusted):
+        super().__init__(daemon=True)
+        self.trusted, self.hits, self.lock, self.socks = trusted, [], threading.Lock(), []
+        for port in ports:
+            try:
+                sk = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                sk.bind(("0.0.0.0", port))
+                sk.listen(16)
+                self.socks.append(sk)
+            except OSError:
+                pass  # port in use or not allowed: skip it quietly
+
+    def run(self):
+        while self.socks:
+            try:
+                ready, _, _ = select.select(self.socks, [], [], 1.0)
+                for sk in ready:
+                    conn, addr = sk.accept()
+                    conn.close()
+                    ip = valid_ip(addr[0])
+                    if ip and ip not in self.trusted and not ipaddress.ip_address(ip).is_loopback:
+                        with self.lock:
+                            if len(self.hits) < 100:
+                                self.hits.append({"ip": ip, "port": sk.getsockname()[1]})
+            except Exception:
+                time.sleep(0.5)
+
+    def flush(self):
+        with self.lock:
+            out, self.hits = self.hits, []
+        seen, uniq = set(), []
+        for h in out:
+            if (h["ip"], h["port"]) not in seen:
+                seen.add((h["ip"], h["port"]))
+                uniq.append(h)
+        return uniq[:50]
+
+
+class DecoyFiles:
+    """Bait files in document folders. Ransomware encrypts, renames or deletes everything it finds, so a changed bait file is an early warning."""
+
+    def __init__(self, dirs):
+        self.paths = []
+        for d in dirs:
+            try:
+                folder = os.path.join(d, "!NetGuard_Decoy")
+                os.makedirs(folder, exist_ok=True)
+                for n in DECOY_NAMES:
+                    f = os.path.join(folder, n)
+                    if not os.path.exists(f):
+                        with open(f, "wb") as fh:
+                            fh.write(DECOY_BODY)
+                    self.paths.append(f)
+            except OSError:
+                continue
+
+    @staticmethod
+    def default_dirs():
+        out = []
+        try:
+            if SYSTEM == "Windows":
+                base = os.path.join(os.environ.get("SystemDrive", "C:") + os.sep, "Users")
+                for u in sorted(os.listdir(base)):
+                    if u.lower() in ("public", "default", "default user", "all users"):
+                        continue
+                    d = os.path.join(base, u, "Documents")
+                    if os.path.isdir(d):
+                        out.append(d)
+            else:
+                for d in [os.path.expanduser("~/Documents")] + [os.path.join("/home", u, "Documents") for u in sorted(os.listdir("/home"))]:
+                    if os.path.isdir(d) and d not in out:
+                        out.append(d)
+        except OSError:
+            pass
+        return out[:5] or [os.path.join(os.environ.get("ProgramData", "/var/tmp") if SYSTEM == "Windows" else "/var/tmp", "netguard-decoy")]
+
+    def check(self):
+        """Returns the bait files that were changed, renamed or deleted, then puts them back so the next change is noticed too."""
+        changed = []
+        for f in self.paths:
+            try:
+                with open(f, "rb") as fh:
+                    ok = fh.read(8192) == DECOY_BODY
+            except OSError:
+                ok = False
+            if not ok:
+                changed.append(os.path.basename(f))
+                try:
+                    with open(f, "wb") as fh:
+                        fh.write(DECOY_BODY)
+                except OSError:
+                    pass
+        return changed
+
+
+# ----------------------------------------------------------------------------- host isolation
+ISO_IN, ISO_OUT = "NETGUARD_ISO_IN", "NETGUARD_ISO_OUT"
+ISO_FLAG = os.path.join(tempfile.gettempdir(), "netguard_isolated.flag")
+
+
+def isolate_host(on, allow):
+    """Cut this machine off from everything except the NetGuard server (and DNS/gateway, so the server name can be found).
+    Returns "on", "off" or "unsupported". Needs administrator / root. Loopback stays open."""
+    run = lambda *c: subprocess.run(c, capture_output=True, text=True, timeout=15)
+    allow = sorted({valid_ip(x) for x in allow if valid_ip(x)})
+    try:
+        if SYSTEM == "Linux" and shutil.which("iptables"):
+            for b in ("iptables", "ip6tables"):
+                if not shutil.which(b):
+                    continue
+                for hook, chain in (("INPUT", ISO_IN), ("OUTPUT", ISO_OUT)):
+                    while run(b, "-D", hook, "-j", chain).returncode == 0:
+                        pass
+                    run(b, "-F", chain)
+                    run(b, "-X", chain)
+                if not on:
+                    continue
+                fam = [ip for ip in allow if (":" in ip) == (b == "ip6tables")]
+                run(b, "-N", ISO_OUT)
+                run(b, "-A", ISO_OUT, "-o", "lo", "-j", "ACCEPT")
+                for ip in fam:
+                    run(b, "-A", ISO_OUT, "-d", ip, "-j", "ACCEPT")
+                run(b, "-A", ISO_OUT, "-j", "DROP")
+                run(b, "-N", ISO_IN)
+                run(b, "-A", ISO_IN, "-i", "lo", "-j", "ACCEPT")
+                for ip in fam:
+                    r = run(b, "-A", ISO_IN, "-s", ip, "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT")
+                    if r.returncode != 0:
+                        run(b, "-A", ISO_IN, "-s", ip, "-m", "state", "--state", "ESTABLISHED,RELATED", "-j", "ACCEPT")
+                run(b, "-A", ISO_IN, "-j", "DROP")
+                run(b, "-I", "OUTPUT", "1", "-j", ISO_OUT)
+                run(b, "-I", "INPUT", "1", "-j", ISO_IN)
+        elif SYSTEM == "Windows":
+            names = [f"NetGuard Isolation {ip}" for ip in allow]
+            for n in names:
+                run("netsh", "advfirewall", "firewall", "delete", "rule", f"name={n}")
+            if on:
+                for ip, n in zip(allow, names):
+                    for d in ("in", "out"):
+                        run("netsh", "advfirewall", "firewall", "add", "rule", f"name={n}", f"dir={d}", "action=allow", f"remoteip={ip}")
+                run("netsh", "advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,blockoutbound")
+            else:
+                run("netsh", "advfirewall", "set", "allprofiles", "firewallpolicy", "blockinbound,allowoutbound")
+        else:
+            return "unsupported"
+    except Exception as e:
+        log(f"isolation change failed: {e}")
+        return "unsupported"
+    try:
+        if on:
+            open(ISO_FLAG, "w").write("1")
+        elif os.path.exists(ISO_FLAG):
+            os.remove(ISO_FLAG)
+    except OSError:
+        pass
+    return "on" if on else "off"
+
+
 # ----------------------------------------------------------------------------- server link
 def post(server, key, path, payload, timeout=6):
     req = urllib.request.Request(server + path, data=json.dumps(payload).encode(), method="POST",
@@ -541,6 +721,9 @@ def main():
     ap.add_argument("--once", action="store_true", help="send one sample, print the reply and exit")
     ap.add_argument("--allow-lan-block", dest="allow_lan_block", action="store_true", default=True, help="allow blocking rogue private LAN addresses (default ON). This host, gateways, DNS servers and the NetGuard server are always protected")
     ap.add_argument("--no-lan-block", dest="allow_lan_block", action="store_false", help="never block private LAN addresses (10/8, 172.16/12, 192.168/16)")
+    ap.add_argument("--no-decoys", action="store_true", help="do not open fake decoy ports or create decoy bait files")
+    ap.add_argument("--decoy-ports", default=",".join(map(str, DECOY_PORTS)), help="fake service ports to open (default 2323,3390,5901)")
+    ap.add_argument("--decoy-dir", action="append", default=[], help="folder to place bait files in (repeatable; default: user Documents folders)")
     ap.add_argument("--install-service", action="store_true", help="install as a startup service (systemd on Linux, Scheduled Task on Windows) and exit")
     ap.add_argument("--dry-run", action="store_true", help="with --install-service: show what would be written and run, change nothing")
     ap.add_argument("--anomaly-floor", type=float, default=300.0, help="packets/s below which a statistical anomaly is never reported (default 300)")
@@ -595,6 +778,36 @@ def main():
         auth_tail = BackgroundPoll(WinAuth())
         log("watching Windows Security log (Event ID 4625) for failed logons" if auth_tail.ok else "cannot read the Security log: run as Administrator for login monitoring")
     trusted = build_trusted(protected)
+    decoy_ports, decoy_files = None, None
+    if not a.no_decoys:
+        try:
+            ports = [int(x) for x in str(a.decoy_ports).split(",") if x.strip().isdigit() and 0 < int(x) < 65536]
+            decoy_ports = DecoyPorts(ports, trusted)
+            if decoy_ports.socks:
+                decoy_ports.start()
+                log("decoy ports ON: " + ", ".join(str(sk.getsockname()[1]) for sk in decoy_ports.socks))
+            else:
+                decoy_ports = None
+            decoy_files = DecoyFiles(a.decoy_dir or DecoyFiles.default_dirs())
+            log(f"decoy bait files ON ({len(decoy_files.paths)} files)")
+        except Exception as e:
+            log(f"decoys unavailable ({e}); continuing without them")
+    iso_state, last_ok = "off", time.time()
+    if os.path.exists(ISO_FLAG) and fw.enabled:
+        iso_state = isolate_host(False, set())  # a leftover isolation from a crash: release it, the server will re-apply if still wanted
+    server_ips = set()
+
+    def resolve_server():
+        out = set()
+        try:
+            for info in socket.getaddrinfo(urlparse(server).hostname, None):
+                ip = valid_ip(info[4][0])
+                if ip:
+                    out.add(ip)
+        except Exception:
+            pass
+        return out
+    server_ips = resolve_server()
     scans = ScanTracker()
     det_pps, det_conn = Anomaly(a.anomaly_floor), Anomaly(a.anomaly_floor_conn)
 
@@ -633,7 +846,14 @@ def main():
                 "auth_failures": auth_tail.poll() if auth_tail else {},
                 "syn_recv": syn_recv, "scans": scans.report(t, a.scan_ports),
                 "ot_hits": {ip: sorted(ps) for ip, ps in ot_hits.items()},
+                "isolated": iso_state if fw.enabled else "unsupported",
             }
+            if decoy_ports:
+                payload["decoy_hits"] = decoy_ports.flush()
+            if decoy_files:
+                bait = decoy_files.check()
+                if bait:
+                    payload["decoy_files"] = {"changed": bait, "dir": os.path.dirname(decoy_files.paths[0]) if decoy_files.paths else ""}
             if anomaly:
                 payload["anomaly"] = {"metric": anomaly[0], **anomaly[1]}
         except Exception as e:
@@ -642,7 +862,17 @@ def main():
         try:
             reply = post(server, a.key, "/api/agent/telemetry", payload)
             backoff = 0
+            last_ok = time.time()
             fw.sync(reply.get("blocks", []))
+            want_iso = bool(reply.get("isolate")) and fw.enabled
+            if want_iso:
+                server_ips = resolve_server() or server_ips
+            if want_iso and iso_state != "on":
+                iso_state = isolate_host(True, server_ips | gateways_and_dns())
+                log("HOST ISOLATED: only the NetGuard server stays reachable")
+            elif not want_iso and iso_state == "on":
+                iso_state = isolate_host(False, set())
+                log("host isolation released")
             if a.once:
                 print(json.dumps(reply))
                 break
@@ -657,7 +887,12 @@ def main():
             backoff = min(30, backoff * 2 or 2)  # keep the last firewall rules while offline
         if backoff:
             stop.wait(backoff)
+            if iso_state == "on" and time.time() - last_ok > 1800:  # fail-open: never leave a machine locked out for good if the server is gone
+                iso_state = isolate_host(False, set())
+                log("server unreachable for 30 min: isolation released so the machine is not locked out")
 
+    if iso_state == "on":
+        isolate_host(False, set())  # a stopped agent can no longer be told to release the isolation
     fw.cleanup(a.keep_rules)
     log("agent stopped" + (" (firewall rules kept)" if a.keep_rules else ""))
 
