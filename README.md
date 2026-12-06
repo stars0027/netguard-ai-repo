@@ -187,3 +187,11 @@ Port-scan false positives fixed (only service ports and pure SYNs count; outboun
 - Backdoor watcher: cron, systemd, SSH keys (Linux); Run keys and scheduled tasks (Windows), checked every 30 s. Turn off with `--no-persist-watch`.
 - Anti-tamper: removed NETGUARD chain raises `tamper_attempt` and is restored; SIGTERM sends a last-breath alarm (`--no-tamper-alert` for planned maintenance).
 - Kill-chain bar in each incident, DEFCON 5→1 badge on the dashboard, Tamil labels and Copilot explanations for the new alert types.
+
+## v31 – 2126 Spatial Quantum Defense OS (front-end redesign; all v30 APIs unchanged)
+- New look: void `#030508`, `blur(20px)` glass, 1px hairline borders, cyan `#38BDF8` / emerald `#10B981` / crimson `#EF4444`. No external fonts or CDN scripts.
+- Login gate: gravity-reactive particle field + breathing iris, floating Auth Dock (Sign in | Create account, Launch Live Sandbox, privacy/terms links).
+- Shell: 212px collapsible rail, slim header, floating AI Command Orb (click or Ctrl+K): jump to pages, inspect an IP, isolate/release a device, ask Copilot; voice in English or Tamil (browser speech recognition). Soft WebAudio chimes for "blocked" and "device online" follow the Sound switch.
+- Dashboard: one posture strip (nominal / N active incidents, DEFCON, heartbeat, Auto-block and Lockdown), 4 KPI cards, 62/38 split (Living Mesh · 3D Cyber Globe with dotted land · Dark Map · Tactical Grid | Traffic · Live Stream · Incidents) and a 24h memory light-ribbon (click a spike to open its incident replay).
+- Devices: 2-row card, secondary actions in a `⋯` menu (Cloak ports, Install commands, Rename, New key, Delete).
+- Site location never stays "waiting": server lookup (ipwho.is, then geojs.io) → manual pin (button under the map) → browser time zone.

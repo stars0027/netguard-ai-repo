@@ -11,7 +11,7 @@
   const unLat = (y, z) => { const n = Math.PI - (2 * Math.PI * y) / W(z); return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n))); };
   const NS = 'http://www.w3.org/2000/svg';
   const sv = (tag, attrs) => { const e = document.createElementNS(NS, tag); for (const k in attrs) e.setAttribute(k, attrs[k]); return e; };
-  const COLORS = { critical: '#ff5557', high: '#ff5557', medium: '#C8792C', low: '#FFF21A', demo: '#A66BFF', site: '#FFF21A', blocked: '#FFF21A' };
+  const COLORS = { critical: '#EF4444', high: '#EF4444', medium: '#F59E0B', low: '#38BDF8', demo: '#7DA2FF', site: '#38BDF8', blocked: '#38BDF8' };
 
   const ESRI = (svc) => (Z, x, y) => `https://server.arcgisonline.com/ArcGIS/rest/services/${svc}/MapServer/tile/${Z}/${y}/${x}`;
   // Tried in order. If one cannot be loaded (blocked, offline, rate-limited) the next is used automatically.
@@ -22,7 +22,7 @@
   ];
 
   // Coarse built-in continents [lon,lat]. Drawn under the tiles so the map is never blank, even if every tile fails.
-  const LAND = [
+  const LAND = window.NgLand = [
     [[-168,66],[-162,70],[-141,70],[-125,70],[-110,73],[-95,72],[-82,69],[-80,63],[-94,59],[-93,50],[-82,46],[-67,45],[-60,48],[-56,52],[-64,60],[-78,62],[-82,56],[-76,52],[-66,45],[-70,42],[-76,35],[-81,31],[-80,25],[-83,29],[-90,30],[-97,27],[-97,21],[-90,21],[-87,21],[-88,16],[-83,10],[-78,8],[-85,10],[-92,15],[-105,20],[-110,24],[-115,30],[-118,34],[-124,40],[-124,48],[-135,58],[-150,60],[-165,60],[-168,66]],
     [[-80,8],[-72,12],[-62,10],[-52,5],[-50,0],[-35,-6],[-40,-20],[-48,-27],[-58,-38],[-65,-42],[-68,-52],[-72,-52],[-74,-40],[-71,-20],[-76,-14],[-81,-5],[-78,2],[-80,8]],
     [[-10,36],[-9,43],[-2,44],[-4,48],[2,51],[8,54],[10,57],[12,56],[20,55],[24,60],[22,66],[28,70],[40,68],[60,69],[70,73],[100,77],[140,72],[170,70],[180,68],[180,65],[160,60],[142,54],[135,44],[128,40],[122,38],[122,30],[120,22],[108,20],[106,10],[100,13],[100,3],[104,1],[98,8],[93,18],[88,22],[80,14],[77,8],[72,20],[67,25],[57,25],[56,27],[50,30],[48,29],[56,18],[44,13],[36,28],[34,31],[28,37],[26,40],[20,40],[16,38],[12,44],[6,43],[-1,38],[-10,36]],
@@ -104,7 +104,7 @@
         }
         const [sx, sy] = toScreen(site.lat, site.lon);
         svg.append(sv('rect', { x: sx - 6, y: sy - 6, width: 12, height: 12, fill: COLORS.site, stroke: '#171717', 'stroke-width': 2, transform: `rotate(45 ${sx} ${sy})` }));
-        const t = sv('text', { x: sx + 11, y: sy + 4, fill: '#FFF21A', 'font-size': 11, 'font-family': 'IBM Plex Mono, monospace' }); t.textContent = 'Your network' + (site.demo ? ' (sample)' : ''); svg.append(t);
+        const t = sv('text', { x: sx + 11, y: sy + 4, fill: '#38BDF8', 'font-size': 11, 'font-family': 'IBM Plex Mono, monospace' }); t.textContent = 'Your network' + (site.demo ? ' (sample)' : ''); svg.append(t);
       }
       for (const m of markers) {
         const [x, y] = toScreen(m.lat, m.lon), col = m.demo ? COLORS.demo : m.blocked ? COLORS.blocked : COLORS[m.severity] || COLORS.high, sel = m.id === selected;
@@ -197,7 +197,10 @@
       if (so < 1e-4) return a.slice();
       const k1 = Math.sin((1 - t) * om) / so, k2 = Math.sin(t * om) / so; return [a[0] * k1 + b[0] * k2, a[1] * k1 + b[1] * k2, a[2] * k1 + b[2] * k2];
     };
-    const col = (m) => m.blocked ? '255,242,26' : m.demo ? '166,107,255' : '255,85,87';
+    let land = null; // dotted continents, sampled once from the built-in outlines
+    const inPoly = (poly, x, y) => { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const a = poly[i], b = poly[j]; if ((a[1] > y) !== (b[1] > y) && x < ((b[0] - a[0]) * (y - a[1])) / (b[1] - a[1]) + a[0]) c = !c; } return c; };
+    const buildLand = () => { land = []; for (let la = -78; la <= 82; la += 3) for (let lo = -180; lo < 180; lo += 3 / Math.max(0.25, Math.cos(la * RAD))) if ((window.NgLand || []).some((p) => inPoly(p, lo, la))) land.push(vec(la, lo)); };
+    const col = (m) => m.blocked ? '16,185,129' : m.demo ? '125,162,255' : '239,68,68';
     function frame(ts) {
       raf = requestAnimationFrame(frame);
       if (dead || cv.hidden || !cv.isConnected || document.hidden) return;
@@ -207,12 +210,15 @@
       const cx = W / 2, cy = H / 2, R = Math.min(W, H) * 0.4;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, W, H);
       const g = ctx.createRadialGradient(cx - R * .3, cy - R * .35, R * .1, cx, cy, R * 1.02);
-      g.addColorStop(0, 'rgba(60,40,110,.55)'); g.addColorStop(1, 'rgba(12,10,22,.92)');
+      g.addColorStop(0, 'rgba(20,60,90,.55)'); g.addColorStop(1, 'rgba(3,5,8,.94)');
       ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, R, 0, 7); ctx.fill();
-      ctx.shadowColor = 'rgba(166,107,255,.8)'; ctx.shadowBlur = 18; ctx.strokeStyle = 'rgba(166,107,255,.75)'; ctx.lineWidth = 1.2; ctx.stroke(); ctx.shadowBlur = 0;
-      ctx.lineWidth = 1; ctx.strokeStyle = 'rgba(166,107,255,.2)'; // graticule
+      ctx.shadowColor = 'rgba(56,189,248,.7)'; ctx.shadowBlur = 18; ctx.strokeStyle = 'rgba(56,189,248,.6)'; ctx.lineWidth = 1.2; ctx.stroke(); ctx.shadowBlur = 0;
+      ctx.lineWidth = 1; ctx.strokeStyle = 'rgba(56,189,248,.12)'; // graticule
       for (let lat = -60; lat <= 60; lat += 30) { ctx.beginPath(); let pen = false; for (let lon = -180; lon <= 180; lon += 6) { const p = proj(vec(lat, lon), R, cx, cy); if (p[2] > 0) { pen ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]); pen = true; } else pen = false; } ctx.stroke(); }
       for (let lon = -180; lon < 180; lon += 30) { ctx.beginPath(); let pen = false; for (let lat = -90; lat <= 90; lat += 6) { const p = proj(vec(lat, lon), R, cx, cy); if (p[2] > 0) { pen ? ctx.lineTo(p[0], p[1]) : ctx.moveTo(p[0], p[1]); pen = true; } else pen = false; } ctx.stroke(); }
+      if (!land) buildLand();
+      ctx.fillStyle = 'rgba(56,189,248,.55)';
+      for (const v of land) { const p = proj(v, R, cx, cy); if (p[2] > 0) ctx.fillRect(p[0] - .8, p[1] - .8, 1.6, 1.6); }
       if (!site) { ctx.fillStyle = 'rgba(245,245,239,.7)'; ctx.font = '12px sans-serif'; ctx.textAlign = 'center'; ctx.fillText('Waiting for your site location…', cx, cy); return; }
       const sv = vec(site.lat, site.lon), now = ts / 1000;
       markers.slice(0, 25).forEach((m, i) => {
@@ -226,7 +232,7 @@
         ctx.shadowBlur = 0;
       });
       const sp = proj(sv, R, cx, cy);
-      if (sp[2] > 0) { const pr = (now % 1.6) / 1.6; ctx.strokeStyle = `rgba(255,242,26,${1 - pr})`; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(sp[0], sp[1], 4 + pr * 18, 0, 7); ctx.stroke(); ctx.fillStyle = '#FFF21A'; ctx.beginPath(); ctx.arc(sp[0], sp[1], 4.5, 0, 7); ctx.fill(); }
+      if (sp[2] > 0) { const pr = (now % 1.6) / 1.6; ctx.strokeStyle = `rgba(56,189,248,${1 - pr})`; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(sp[0], sp[1], 4 + pr * 18, 0, 7); ctx.stroke(); ctx.fillStyle = '#38BDF8'; ctx.beginPath(); ctx.arc(sp[0], sp[1], 4.5, 0, 7); ctx.fill(); }
     }
     cv.addEventListener('pointerdown', (e) => { drag = { x: e.clientX, y: e.clientY }; try { cv.setPointerCapture(e.pointerId); } catch { /* ignore */ } });
     cv.addEventListener('pointermove', (e) => { if (!drag) return; rot += (e.clientX - drag.x) * 0.006; tilt = Math.max(-1, Math.min(1, tilt + (e.clientY - drag.y) * 0.004)); drag = { x: e.clientX, y: e.clientY }; });

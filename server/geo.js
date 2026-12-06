@@ -59,7 +59,17 @@ async function lookup(ip, demo = false) {
   if (hit && Date.now() - hit.at < TTL) return hit.data;
   let data;
   try {
-    const [j, rdns] = await Promise.all([fetchJson(`${BASE()}/${encodeURIComponent(ip)}`, 4000), reverse(ip)]);
+    let j0, rdns0;
+    try { [j0, rdns0] = await Promise.all([fetchJson(`${BASE()}/${encodeURIComponent(ip)}`, 4000), reverse(ip)]); if (!j0 || j0.success === false) throw new Error((j0 && j0.message) || 'lookup failed'); }
+    catch (e1) { // second source: geojs.io (no key). Same fields, different names.
+      const fb = (process.env.GEO_FALLBACK_BASE || 'https://get.geojs.io/v1/ip/geo').replace(/\/$/, '');
+      const g = await fetchJson(`${fb}/${encodeURIComponent(ip)}.json`, 4000);
+      const la = parseFloat(g.latitude), lo = parseFloat(g.longitude);
+      if (!g || !Number.isFinite(la) || !Number.isFinite(lo)) throw e1;
+      j0 = { country_code: g.country_code, country: g.country, region: g.region, city: g.city, latitude: la, longitude: lo, connection: { asn: g.asn, org: g.organization_name, isp: g.organization_name } };
+      rdns0 = await reverse(ip);
+    }
+    const [j, rdns] = [j0, rdns0];
     if (!j || j.success === false) throw new Error((j && j.message) || 'lookup failed');
     const c = j.connection || {};
     data = { ip, country_code: j.country_code || null, country: j.country || null, region: j.region || null, city: j.city || null,

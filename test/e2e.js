@@ -561,6 +561,22 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     ok((await call('GET', '/api/copilot?q=' + encodeURIComponent('what is ghost shell')).catch(() => ({ status: 0 }))).status !== 500, 'v30: copilot handles the new alert types'); }
   { const tamil = (await call('POST', '/api/copilot', { question: 'what is a ghost shell?', lang: 'ta' })).data;
     ok(/Ghost shell/.test(JSON.stringify(tamil)) && /[\u0B80-\u0BFF]/.test(JSON.stringify(tamil)), 'v30: Tamil copilot explains the new alert types'); }
+  // ---- v31: 2126 UI shipped + geo fallback
+  console.log('v31 spatial UI');
+  { const http = require('node:http'), geo = require('../server/geo.js');
+    const bad = http.createServer((q, r) => { r.statusCode = 503; r.end('{}'); }), good = http.createServer((q, r) => { r.setHeader('Content-Type', 'application/json'); r.end(JSON.stringify({ latitude: '13.0827', longitude: '80.2707', country: 'India', country_code: 'IN', city: 'Chennai', region: 'Tamil Nadu', organization_name: 'Example ISP', asn: 64496 })); });
+    await new Promise((res) => bad.listen(0, res)); await new Promise((res) => good.listen(0, res));
+    process.env.GEO_API_BASE = `http://127.0.0.1:${bad.address().port}`; process.env.GEO_FALLBACK_BASE = `http://127.0.0.1:${good.address().port}`;
+    const g = await geo.lookup('9.9.9.9', false);
+    ok(g.lat === 13.0827 && g.lon === 80.2707 && g.city === 'Chennai' && g.asn === 'AS64496', 'v31: when the first Geo-IP service fails, geojs.io is used as the second source');
+    good.close(); bad.close(); delete process.env.GEO_API_BASE; delete process.env.GEO_FALLBACK_BASE; }
+  { const [appjs, mapjs, css, html] = await Promise.all(['/app.js', '/map.js', '/styles.css', '/'].map((u) => fetch(base + u).then((r) => r.text())));
+    ok(css.includes('#030508') && css.includes('blur(20px)') && css.includes('#38BDF8') && css.includes('rgba(255,255,255,.08)'), 'v31: void background, blur(20px) glass, cyan accent and thin borders are in the stylesheet');
+    ok(appjs.includes('quantumField') && appjs.includes('Launch Live Sandbox') && !appjs.includes("class: 'pubcard'"), 'v31: login has the particle field, the sandbox launch button and no text-card wall');
+    ok(appjs.includes('class: \'orb\'') && appjs.includes('SpeechRecognition') && appjs.includes('chime(') && appjs.includes('isolateDev'), 'v31: AI orb, voice input, chimes and isolate command are shipped');
+    ok(appjs.includes('organism()') && appjs.includes('ribbon(') && appjs.includes('3D Cyber Globe') && appjs.includes('main62') && appjs.includes('splitActions'), 'v31: organism, light-ribbon, 62/38 split and device menu are shipped');
+    ok(mapjs.includes('NgLand') && mapjs.includes('buildLand'), 'v31: globe draws dotted continents');
+    ok(!/#FFF21A/i.test(appjs + css + mapjs) && !html.includes('cdn.'), 'v31: no neon yellow left and no CDN script'); }
   // ---- 4. OT ports, anomaly, dead-man
   await t2({ pps: 120, connections: [{ ip: '45.33.32.160', lport: 502, state: 'ESTABLISHED' }] });
   let alr = await call('GET', '/api/alerts'); if (!Array.isArray(alr.data)) console.log('ALERTS?', alr.status, JSON.stringify(alr.data)); let al = alr.data;
